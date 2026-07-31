@@ -112,20 +112,34 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegion
 fn draw_images(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegion>, base: bool) {
     let theme = app.theme();
     let header = sort_header(app, Tab::Images);
+    let cols = [
+        Constraint::Percentage(26),
+        Constraint::Length(12),
+        Constraint::Length(11),
+        Constraint::Length(8),
+        Constraint::Length(10),
+        Constraint::Min(16),
+    ];
+    let widths = column_widths(area, &cols);
+    let w = |i: usize| *widths.get(i).unwrap_or(&0) as usize;
 
     let rows: Vec<Row> = app
         .images()
         .iter()
         .enumerate()
         .map(|(i, img)| {
-            let info = img
-                .primary_reference()
-                .and_then(|r| app.updates().get(&r).cloned());
+            let reference = img.primary_reference();
+            let info = reference.as_ref().and_then(|r| app.updates().get(r).cloned());
+            let deferred = reference.as_ref().and_then(|r| app.deferred_days_left(r));
             let style = row_style(theme, i == app.selected());
+            let update = match deferred {
+                Some(days) => deferred_cell(theme, days, w(5)),
+                None => update_cell(theme, info.as_ref(), w(5)),
+            };
             Row::new(vec![
-                Cell::from(img.short_name()),
+                Cell::from(truncate_ellipsis(&img.short_name(), w(0))),
                 Cell::from(Span::styled(
-                    img.version.clone().unwrap_or_else(|| "—".to_string()),
+                    truncate_ellipsis(&img.version.clone().unwrap_or_else(|| "—".to_string()), w(1)),
                     Style::default().fg(theme.fg),
                 )),
                 Cell::from(Span::styled(
@@ -133,54 +147,41 @@ fn draw_images(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
                     Style::default().fg(theme.dim),
                 )),
                 Cell::from(Span::styled(
-                    img.source_short(),
+                    truncate_ellipsis(&img.source_short(), w(3)),
                     Style::default().fg(theme.secondary),
                 )),
                 Cell::from(format_bytes(img.size)),
-                Cell::from(update_cell(theme, info.as_ref())),
+                Cell::from(update),
             ])
             .style(style)
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(26),
-            Constraint::Length(12),
-            Constraint::Length(11),
-            Constraint::Length(8),
-            Constraint::Length(10),
-            Constraint::Min(16),
-        ],
-    )
-    .header(header)
-    .block(list_block(theme, &format!(" Images ({}) ", app.images().len())));
+    let table = Table::new(rows, cols)
+        .header(header)
+        .block(list_block(theme, &format!(" Images ({}) ", app.images().len())));
     let count = app.images().len();
     let offset = list_offset(app, count, area);
     let mut ts = TableState::default().with_offset(offset);
     f.render_stateful_widget(table, area, &mut ts);
     draw_list_scrollbar(f, area, count, offset);
     record_rows(regions, area, count, offset, base);
-    record_header(
-        regions,
-        area,
-        &[
-            Constraint::Percentage(26),
-            Constraint::Length(12),
-            Constraint::Length(11),
-            Constraint::Length(8),
-            Constraint::Length(10),
-            Constraint::Min(16),
-        ],
-        Tab::Images,
-        base,
-    );
+    record_header(regions, area, &cols, Tab::Images, base);
 }
 
 fn draw_containers(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegion>, base: bool) {
     let theme = app.theme();
     let header = sort_header(app, Tab::Containers);
+    let cols = [
+        Constraint::Percentage(20),
+        Constraint::Percentage(26),
+        Constraint::Length(14),
+        Constraint::Length(7),
+        Constraint::Length(15),
+        Constraint::Min(16),
+    ];
+    let widths = column_widths(area, &cols);
+    let w = |i: usize| *widths.get(i).unwrap_or(&0) as usize;
 
     let rows: Vec<Row> = app
         .containers()
@@ -188,6 +189,7 @@ fn draw_containers(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<Click
         .enumerate()
         .map(|(i, c)| {
             let info = app.updates().get(&c.image).cloned();
+            let deferred = app.deferred_days_left(&c.image);
             let (cpu, mem) = match app.stats().get(&c.id) {
                 Some(s) => (
                     format!("{:.1}", s.cpu_percent),
@@ -205,31 +207,23 @@ fn draw_containers(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<Click
             } else {
                 c.status.clone()
             };
+            let update = match deferred {
+                Some(days) => deferred_cell(theme, days, w(5)),
+                None => update_cell(theme, info.as_ref(), w(5)),
+            };
             Row::new(vec![
-                Cell::from(c.display_name()),
-                Cell::from(c.image.clone()),
-                Cell::from(Span::styled(state_text, state_style)),
+                Cell::from(truncate_ellipsis(&c.display_name(), w(0))),
+                Cell::from(truncate_ellipsis(&c.image, w(1))),
+                Cell::from(Span::styled(truncate_ellipsis(&state_text, w(2)), state_style)),
                 Cell::from(cpu),
                 Cell::from(mem),
-                Cell::from(update_cell(theme, info.as_ref())),
+                Cell::from(update),
             ])
             .style(row_style(theme, i == app.selected()))
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(20),
-            Constraint::Percentage(26),
-            Constraint::Length(14),
-            Constraint::Length(7),
-            Constraint::Length(13),
-            Constraint::Min(16),
-        ],
-    )
-    .header(header)
-    .block(list_block(
+    let table = Table::new(rows, cols).header(header).block(list_block(
         theme,
         &format!(" Containers ({}) ", app.containers().len()),
     ));
@@ -239,20 +233,7 @@ fn draw_containers(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<Click
     f.render_stateful_widget(table, area, &mut ts);
     draw_list_scrollbar(f, area, count, offset);
     record_rows(regions, area, count, offset, base);
-    record_header(
-        regions,
-        area,
-        &[
-            Constraint::Percentage(20),
-            Constraint::Percentage(26),
-            Constraint::Length(14),
-            Constraint::Length(7),
-            Constraint::Length(13),
-            Constraint::Min(16),
-        ],
-        Tab::Containers,
-        base,
-    );
+    record_header(regions, area, &cols, Tab::Containers, base);
 }
 
 /// Build a table header row whose active sort column shows a direction arrow.
@@ -383,19 +364,27 @@ fn draw_space(f: &mut Frame, app: &App, area: Rect) {
     };
 
     let entries = [
-        ("Images", u.images_total, u.images_reclaimable, u.images_count),
+        ("Images", u.images_total, u.images_reclaimable, u.images_count, u.images_active),
         (
             "Containers",
             u.containers_total,
             u.containers_reclaimable,
             u.containers_count,
+            u.containers_active,
         ),
-        ("Volumes", u.volumes_total, u.volumes_reclaimable, u.volumes_count),
+        (
+            "Volumes",
+            u.volumes_total,
+            u.volumes_reclaimable,
+            u.volumes_count,
+            u.volumes_active,
+        ),
         (
             "Build cache",
             u.build_cache_total,
             u.build_cache_reclaimable,
             u.build_cache_count,
+            u.build_cache_active,
         ),
     ];
 
@@ -405,13 +394,13 @@ fn draw_space(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Min(1), Constraint::Length(2)])
         .split(inner);
 
-    let header = Row::new(vec!["TYPE", "TOTAL", "RECLAIMABLE", "ITEMS", "RECLAIMABLE"])
+    let header = Row::new(vec!["TYPE", "TOTAL", "RECLAIMABLE", "ITEMS (ACTIVE)", "RECLAIMABLE %"])
         .style(Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD));
 
     let bar_width = 20usize;
     let rows: Vec<Row> = entries
         .iter()
-        .map(|(label, total, reclaimable, count)| {
+        .map(|(label, total, reclaimable, count, active)| {
             let ratio = if *total > 0 {
                 (*reclaimable as f64 / *total as f64).clamp(0.0, 1.0)
             } else {
@@ -437,7 +426,7 @@ fn draw_space(f: &mut Frame, app: &App, area: Rect) {
                     format_bytes(*reclaimable),
                     Style::default().fg(theme.warn),
                 )),
-                Cell::from(format!("{count}")),
+                Cell::from(format!("{count} ({active})")),
                 Cell::from(bar),
             ])
         })
@@ -449,7 +438,7 @@ fn draw_space(f: &mut Frame, app: &App, area: Rect) {
             Constraint::Length(12),
             Constraint::Length(11),
             Constraint::Length(12),
-            Constraint::Length(6),
+            Constraint::Length(14),
             Constraint::Min(20),
         ],
     )
@@ -477,14 +466,22 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
 
-    let status = Paragraph::new(Line::from(vec![
-        Span::styled(" ● ", Style::default().fg(theme.ok)),
-        Span::styled(app.status_message().to_string(), Style::default().fg(theme.fg)),
-    ]));
-    f.render_widget(status, chunks[0]);
+    // Status line, with a persistent select-mode badge.
+    let mut status_spans = vec![Span::styled(" ● ", Style::default().fg(theme.ok))];
+    if app.select_mode() {
+        status_spans.push(Span::styled(
+            "[SELECT] ",
+            Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+        ));
+    }
+    status_spans.push(Span::styled(
+        app.status_message().to_string(),
+        Style::default().fg(theme.fg),
+    ));
+    f.render_widget(Paragraph::new(Line::from(status_spans)), chunks[0]);
 
-    // Build clickable shortcut segments for the active tab.
-    let mut segments: Vec<(&str, UiAction)> = vec![
+    // Leading (tab-specific) shortcuts, plus a pinned tail that is always shown.
+    let mut head: Vec<(&str, UiAction)> = vec![
         ("q quit", UiAction::Quit),
         (": palette", UiAction::OpenPalette),
         ("u check", UiAction::CheckSelected),
@@ -492,7 +489,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
         ("⏎ details", UiAction::Details),
     ];
     match app.tab() {
-        Tab::Containers => segments.extend([
+        Tab::Containers => head.extend([
             ("a apply", UiAction::Apply),
             ("s start/stop", UiAction::StartStop),
             ("R restart", UiAction::Restart),
@@ -502,40 +499,71 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
             ("d defer", UiAction::Defer),
             ("p prune", UiAction::OpenPrune),
         ]),
-        Tab::Images => segments.extend([
+        Tab::Images => head.extend([
             ("w changelog", UiAction::Changelog),
             ("d defer", UiAction::Defer),
             ("p prune", UiAction::OpenPrune),
         ]),
-        Tab::Space => segments.extend([
+        Tab::Space => head.extend([
             ("p prune", UiAction::OpenPrune),
             ("r refresh", UiAction::Refresh),
         ]),
     }
-    segments.push(("o sort", UiAction::CycleSort));
-    segments.push(("y select", UiAction::ToggleMouse));
-    segments.push(("T theme", UiAction::CycleTheme));
-    segments.push(("? help", UiAction::Help));
+    let tail: [(&str, UiAction); 4] = [
+        ("o sort", UiAction::CycleSort),
+        ("y select", UiAction::ToggleMouse),
+        ("T theme", UiAction::CycleTheme),
+        ("? help", UiAction::Help),
+    ];
 
     let sep = " · ";
-    let mut spans: Vec<Span> = Vec::new();
-    let mut x = chunks[1].x;
+    let sep_w = sep.chars().count() as u16;
+    let seg_w = |s: &str| s.chars().count() as u16;
+    let tail_w: u16 = tail.iter().map(|(l, _)| sep_w + seg_w(l)).sum();
+    let ell_w = sep_w + 1;
+
     let y = chunks[1].y;
     let max_x = chunks[1].x + chunks[1].width;
-    for (idx, (label, action)) in segments.iter().enumerate() {
-        if idx > 0 {
-            spans.push(Span::styled(sep, Style::default().fg(theme.border)));
-            x += sep.chars().count() as u16;
+    let mut x = chunks[1].x;
+    let mut spans: Vec<Span> = Vec::new();
+    let mut truncated = false;
+
+    for (i, (label, action)) in head.iter().enumerate() {
+        let lead = if i > 0 { sep_w } else { 0 };
+        let reserve = tail_w + if i + 1 < head.len() { ell_w } else { 0 };
+        if x + lead + seg_w(label) + reserve > max_x {
+            truncated = true;
+            break;
         }
-        let width = label.chars().count() as u16;
-        if x + width > max_x {
-            break; // ran out of horizontal room
+        if i > 0 {
+            spans.push(Span::styled(sep, Style::default().fg(theme.border)));
+            x += sep_w;
         }
         spans.push(Span::styled(*label, Style::default().fg(theme.dim)));
         if base {
-            push_region(regions, x, y, width, ClickTarget::Action(*action));
+            push_region(regions, x, y, seg_w(label), ClickTarget::Action(*action));
         }
-        x += width;
+        x += seg_w(label);
+    }
+
+    if truncated {
+        spans.push(Span::styled(sep, Style::default().fg(theme.border)));
+        x += sep_w;
+        spans.push(Span::styled("…", Style::default().fg(theme.dim)));
+        x += 1;
+    }
+
+    for (label, action) in tail.iter() {
+        if x + sep_w + seg_w(label) > max_x {
+            break;
+        }
+        spans.push(Span::styled(sep, Style::default().fg(theme.border)));
+        x += sep_w;
+        spans.push(Span::styled(*label, Style::default().fg(theme.dim)));
+        if base {
+            push_region(regions, x, y, seg_w(label), ClickTarget::Action(*action));
+        }
+        x += seg_w(label);
     }
     f.render_widget(Paragraph::new(Line::from(spans)), chunks[1]);
 }
@@ -544,36 +572,66 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
 
 fn draw_help(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     let theme = app.theme();
-    let text = vec![
-        Line::from(Span::styled(
-            "DockerSmith — keys",
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from("  ⇥ / 1-3      switch tab (Images · Containers · Space)"),
-        Line::from("  ↑↓ / j k     move selection"),
-        Line::from("  r            refresh"),
-        Line::from("  u / U        check update (selected / all)"),
-        Line::from("  ⏎            update details (versions, dates, changelog)"),
-        Line::from("  a            apply update — pull + recreate container"),
-        Line::from("  s            start/stop container"),
-        Line::from("  R            restart container"),
-        Line::from("  L            view container logs"),
-        Line::from("  w            view changelog (What's new?)"),
-        Line::from("  x            remove container"),
-        Line::from("  d            defer update 30 days"),
-        Line::from("  p            prune menu"),
-        Line::from("  o / O        cycle sort column / reverse direction"),
-        Line::from("  y            select mode (mouse off, so you can copy text)"),
-        Line::from("  T            cycle theme"),
-        Line::from("  q / Esc      quit / close overlay"),
-    ];
-    let area = centered_rect(64, 60, f.area());
+    let lines = help_lines(theme);
+    let area = centered_rect_lines(80, lines.len() as u16 + 2, f.area());
     f.render_widget(Clear, area);
     push_overlay_backdrop(regions, area);
-    let p = Paragraph::new(text)
-        .block(overlay_block(theme, " Help "))
-        .wrap(Wrap { trim: true });
+    render_scroll_box(f, app, area, "Help", &lines);
+}
+
+/// The help overlay's content lines (kept in sync with the key bindings).
+fn help_lines(theme: &crate::theme::Theme) -> Vec<Line<'static>> {
+    let head = Style::default().fg(theme.accent).add_modifier(Modifier::BOLD);
+    vec![
+        Line::from(Span::styled("DockerSmith — keys", head)),
+        Line::from(""),
+        Line::from("  ⇥ / 1-3        switch tab (Images · Containers · Space)"),
+        Line::from("  ↑↓ / j k       move selection"),
+        Line::from("  g / G          jump to top / bottom"),
+        Line::from("  r              refresh"),
+        Line::from("  u / U          check update (selected / all)"),
+        Line::from("  ⏎              update details (versions, dates, changelog)"),
+        Line::from("  a              apply update — pull + recreate container"),
+        Line::from("  s / R          start-stop / restart container"),
+        Line::from("  L / w          logs / changelog"),
+        Line::from("  x              remove container"),
+        Line::from("  d              defer update 30 days (toggle)"),
+        Line::from("  p              prune menu"),
+        Line::from("  o / O          cycle sort column / reverse direction"),
+        Line::from("  y              select mode (mouse off, so you can copy text)"),
+        Line::from("  T              cycle theme"),
+        Line::from("  : / Ctrl-P     command palette"),
+        Line::from("  ? / Esc        help / close overlay"),
+        Line::from("  q / Ctrl-C     quit"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  In overlays: ↑↓ / j k / PgUp / PgDn / g / G scroll · Esc closes",
+            Style::default().fg(theme.dim),
+        )),
+    ]
+}
+
+/// Render `lines` inside `area` with the shared overlay scroll state, clamping the
+/// offset to a full last page and showing a `[shown/total]` indicator when clipped.
+fn render_scroll_box(f: &mut Frame, app: &App, area: Rect, title: &str, lines: &[Line<'static>]) {
+    let theme = app.theme();
+    let visible = area.height.saturating_sub(2) as usize;
+    let max_start = lines.len().saturating_sub(visible);
+    let start = app.overlay_scroll().min(max_start);
+    app.set_overlay_scroll(start);
+    let shown: Vec<Line> = lines.iter().skip(start).take(visible).cloned().collect();
+    let title = if lines.len() > visible {
+        format!(
+            " {title}  [{}/{}] ",
+            (start + visible).min(lines.len()),
+            lines.len()
+        )
+    } else {
+        format!(" {title} ")
+    };
+    let p = Paragraph::new(shown)
+        .block(overlay_block(theme, &title))
+        .wrap(Wrap { trim: false });
     f.render_widget(p, area);
 }
 
@@ -688,32 +746,57 @@ fn draw_confirm(f: &mut Frame, app: &App, action: &ConfirmAction, regions: &mut 
         ConfirmAction::PruneImages(false) => "Prune dangling images?".to_string(),
         ConfirmAction::PruneImages(true) => "Prune ALL unused images?".to_string(),
         ConfirmAction::PruneContainers => "Prune all stopped containers?".to_string(),
-        ConfirmAction::PruneVolumes => "Prune all unused volumes?".to_string(),
+        ConfirmAction::PruneVolumes => {
+            "Prune all unused volumes?\nThis permanently deletes their data.".to_string()
+        }
         ConfirmAction::PruneBuildCache => "Prune the build cache?".to_string(),
-        ConfirmAction::PruneAll => "Prune EVERYTHING unused?".to_string(),
+        ConfirmAction::PruneAll => {
+            "Prune EVERYTHING unused — including volumes?\nThis permanently deletes unused volume data.".to_string()
+        }
         ConfirmAction::ApplyUpdate(_, image) => {
             format!("Pull {image} and recreate this container?\n(preserves volumes, ports, env, and networks)")
         }
     };
-    let text = vec![
-        Line::from(Span::styled(
-            desc,
-            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                "[ Yes ]",
-                Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("      "),
-            Span::styled(
-                "[ No ]",
-                Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
-            ),
-        ]),
-    ];
-    let area = centered_rect(56, 22, f.area());
+    let destructive = action.is_destructive();
+    // Buttons keep the same positions (Yes left, No right) so click regions stay
+    // fixed; for destructive actions the default is No, shown by emphasis + hint.
+    let (yes_style, no_style) = if destructive {
+        (
+            Style::default().fg(theme.dim),
+            Style::default()
+                .fg(theme.ok)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        )
+    } else {
+        (
+            Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        )
+    };
+    let mut text: Vec<Line> = desc
+        .lines()
+        .map(|l| {
+            Line::from(Span::styled(
+                l.to_string(),
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            ))
+        })
+        .collect();
+    let desc_lines = text.len() as u16;
+    text.push(Line::from(""));
+    text.push(Line::from(vec![
+        Span::styled("[ Yes ]", yes_style),
+        Span::raw("      "),
+        Span::styled("[ No ]", no_style),
+    ]));
+    if destructive {
+        text.push(Line::from(""));
+        text.push(Line::from(Span::styled(
+            "Enter/Esc = No · press y to confirm",
+            Style::default().fg(theme.dim),
+        )));
+    }
+    let area = centered_rect(56, 26, f.area());
     f.render_widget(Clear, area);
     push_overlay_backdrop(regions, area);
     f.render_widget(
@@ -723,40 +806,23 @@ fn draw_confirm(f: &mut Frame, app: &App, action: &ConfirmAction, regions: &mut 
         area,
     );
 
-    // Clickable Yes/No buttons on the centered button row (3rd content line).
-    let btn_y = area.y + 1 + 2;
+    // Clickable Yes/No buttons on the button row (after the description + blank line).
+    let btn_y = area.y + 1 + desc_lines + 1;
     let center = area.x + area.width / 2;
     push_region(regions, center.saturating_sub(10), btn_y, 7, ClickTarget::Action(UiAction::ConfirmYes));
     push_region(regions, center + 3, btn_y, 6, ClickTarget::Action(UiAction::ConfirmNo));
 }
 
 fn draw_scroll_overlay(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
-    let theme = app.theme();
     let area = centered_rect(84, 80, f.area());
     f.render_widget(Clear, area);
     push_overlay_backdrop(regions, area);
-
-    let visible_height = area.height.saturating_sub(2) as usize;
-    let start = app
-        .overlay_scroll()
-        .min(app.overlay_view().len().saturating_sub(1));
-    let lines: Vec<Line> = app
-        .overlay_view()
-        .iter()
-        .skip(start)
-        .take(visible_height)
-        .cloned()
-        .collect();
-
     let title = if app.overlay_title().is_empty() {
-        " View ".to_string()
+        "View".to_string()
     } else {
-        format!(" {} ", app.overlay_title())
+        app.overlay_title().to_string()
     };
-    let p = Paragraph::new(lines)
-        .block(overlay_block(theme, &title))
-        .wrap(Wrap { trim: false });
-    f.render_widget(p, area);
+    render_scroll_box(f, app, area, &title, app.overlay_view());
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -791,13 +857,15 @@ fn row_style(theme: &crate::theme::Theme, selected: bool) -> Style {
     }
 }
 
-fn update_cell(theme: &crate::theme::Theme, info: Option<&UpdateInfo>) -> Line<'static> {
+fn update_cell(theme: &crate::theme::Theme, info: Option<&UpdateInfo>, width: usize) -> Line<'static> {
     let Some(info) = info else {
         return Line::from(Span::styled("-", Style::default().fg(theme.dim)));
     };
     let (text, color) = match &info.status {
         UpdateStatus::UpdateAvailable => (
-            info.transition().unwrap_or_else(|| "UPDATE".to_string()),
+            info.transition()
+                .map(|t| compact_transition(&t))
+                .unwrap_or_else(|| "UPDATE".to_string()),
             theme.warn,
         ),
         UpdateStatus::UpToDate => (
@@ -810,7 +878,74 @@ fn update_cell(theme: &crate::theme::Theme, info: Option<&UpdateInfo>) -> Line<'
         UpdateStatus::LocalOnly => ("local build".to_string(), theme.dim),
         UpdateStatus::Error(_) => ("error".to_string(), theme.err),
     };
-    Line::from(Span::styled(text, Style::default().fg(color)))
+    Line::from(Span::styled(
+        truncate_ellipsis(&text, width),
+        Style::default().fg(color),
+    ))
+}
+
+/// A "deferred (Nd)" badge shown in place of the update column for a deferral.
+fn deferred_cell(theme: &crate::theme::Theme, days: i64, width: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        truncate_ellipsis(&format!("deferred ({days}d)"), width),
+        Style::default().fg(theme.dim).add_modifier(Modifier::ITALIC),
+    ))
+}
+
+/// Truncate `s` to `width` display columns, adding an ellipsis when clipped.
+fn truncate_ellipsis(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= width {
+        return s.to_string();
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = s.chars().take(width - 1).collect();
+    out.push('…');
+    out
+}
+
+/// The actual rendered width of each column for a list table.
+fn column_widths(area: Rect, constraints: &[Constraint]) -> Vec<u16> {
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: 1,
+    };
+    Layout::horizontal(constraints)
+        .spacing(1)
+        .split(inner)
+        .iter()
+        .map(|r| r.width)
+        .collect()
+}
+
+/// Trim the year from `YYYY-MM-DD` tokens so date transitions fit narrow cells.
+fn compact_transition(s: &str) -> String {
+    s.split(' ')
+        .map(|tok| {
+            let b = tok.as_bytes();
+            let is_iso_date = b.len() == 10
+                && b.iter().enumerate().all(|(i, &c)| {
+                    if i == 4 || i == 7 {
+                        c == b'-'
+                    } else {
+                        c.is_ascii_digit()
+                    }
+                });
+            if is_iso_date {
+                tok[5..].to_string()
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The update-details overlay: current vs latest version/date plus changelog link.
@@ -916,8 +1051,9 @@ fn draw_update_details(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
     }
 
     lines.push(Line::from(""));
+    let footer_text = "  u recheck · w changelog · Esc close";
     lines.push(Line::from(Span::styled(
-        "  u recheck · w changelog · Esc close",
+        footer_text,
         Style::default().fg(theme.dim),
     )));
 
@@ -929,11 +1065,23 @@ fn draw_update_details(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
         area,
     );
 
-    // Clickable action words on the footer row: "  u recheck · w changelog · Esc close".
+    // Clickable action words, positioned from the actual footer text (column, not
+    // byte, offsets) so edits to the text keep the hit regions aligned.
     let base_x = area.x + 1;
-    push_region(regions, base_x + 2, footer_row, 9, ClickTarget::Action(UiAction::CheckSelected));
-    push_region(regions, base_x + 14, footer_row, 11, ClickTarget::Action(UiAction::Changelog));
-    push_region(regions, base_x + 28, footer_row, 9, ClickTarget::Action(UiAction::CloseOverlay));
+    let col_of = |needle: &str| {
+        footer_text
+            .find(needle)
+            .map(|b| base_x + footer_text[..b].chars().count() as u16)
+    };
+    if let Some(x) = col_of("u recheck") {
+        push_region(regions, x, footer_row, 9, ClickTarget::Action(UiAction::CheckSelected));
+    }
+    if let Some(x) = col_of("w changelog") {
+        push_region(regions, x, footer_row, 11, ClickTarget::Action(UiAction::Changelog));
+    }
+    if let Some(x) = col_of("Esc close") {
+        push_region(regions, x, footer_row, 9, ClickTarget::Action(UiAction::CloseOverlay));
+    }
 }
 
 
@@ -1141,22 +1289,32 @@ fn step_icon(
     }
 }
 
-/// A centered rectangle occupying `percent_x` × `percent_y` of `r`.
+/// A centered rectangle occupying `percent_x` × `percent_y` of `r`, never smaller
+/// than a readable floor (so overlays stay legible on tiny terminals).
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vertical[1])[1]
+    let width = (r.width * percent_x / 100).max(MIN_OVERLAY_W.min(r.width));
+    let height = (r.height * percent_y / 100).max(MIN_OVERLAY_H.min(r.height));
+    centered(width, height, r)
+}
+
+/// A centered rectangle `percent_x` wide and exactly `height` rows tall (capped to
+/// the available height), used for content-sized overlays like Help.
+fn centered_rect_lines(percent_x: u16, height: u16, r: Rect) -> Rect {
+    let width = (r.width * percent_x / 100).max(MIN_OVERLAY_W.min(r.width));
+    let height = height.clamp(MIN_OVERLAY_H.min(r.height), r.height);
+    centered(width, height, r)
+}
+
+/// Minimum overlay dimensions, so pop-ups don't clip to unreadable slivers.
+const MIN_OVERLAY_W: u16 = 32;
+const MIN_OVERLAY_H: u16 = 7;
+
+/// Center a `width` × `height` rect within `r`.
+fn centered(width: u16, height: u16, r: Rect) -> Rect {
+    Rect {
+        x: r.x + (r.width.saturating_sub(width)) / 2,
+        y: r.y + (r.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    }
 }

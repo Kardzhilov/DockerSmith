@@ -290,8 +290,9 @@ impl DockerClient {
                 Ok(output) => {
                     let text = output.to_string();
                     for line in text.split('\n') {
-                        if !line.is_empty() {
-                            lines.push(line.to_string());
+                        let clean = crate::util::strip_ansi(line);
+                        if !clean.trim().is_empty() {
+                            lines.push(clean);
                         }
                     }
                 }
@@ -707,6 +708,9 @@ fn compute_disk_usage(df: &bollard::models::SystemDataUsageResponse) -> DiskUsag
         for c in cache {
             let size = c.size.unwrap_or(0);
             u.build_cache_total += size;
+            if c.in_use.unwrap_or(false) {
+                u.build_cache_active += 1;
+            }
             if !c.in_use.unwrap_or(false) && !c.shared.unwrap_or(false) {
                 u.build_cache_reclaimable += size;
             }

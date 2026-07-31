@@ -196,6 +196,7 @@ pub struct DiskUsage {
     pub build_cache_total: i64,
     pub build_cache_reclaimable: i64,
     pub build_cache_count: usize,
+    pub build_cache_active: usize,
 }
 
 impl DiskUsage {
@@ -275,10 +276,16 @@ impl UpdateInfo {
     }
 
     /// A compact `current → latest` string for the table, when both are known.
+    ///
+    /// Falls back to the build-date transition when the version labels are
+    /// identical (or absent), so a real change never renders as `x → x`.
     pub fn transition(&self) -> Option<String> {
         match (self.current_label(), self.latest_label()) {
-            (Some(a), Some(b)) => Some(format!("{a} → {b}")),
-            _ => None,
+            (Some(a), Some(b)) if a != b => Some(format!("{a} → {b}")),
+            _ => match (&self.current_date, &self.latest_date) {
+                (Some(a), Some(b)) if a != b => Some(format!("{a} → {b}")),
+                _ => None,
+            },
         }
     }
 }

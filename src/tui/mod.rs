@@ -153,6 +153,7 @@ pub enum PaletteAction {
     GotoContainers,
     GotoSpace,
     ApplySelected,
+    ClearDeferrals,
     Quit,
 }
 
@@ -169,6 +170,7 @@ impl PaletteAction {
             ("Go to: Containers", PaletteAction::GotoContainers),
             ("Go to: Space", PaletteAction::GotoSpace),
             ("Apply update to selected container", PaletteAction::ApplySelected),
+            ("Clear all deferrals", PaletteAction::ClearDeferrals),
             ("Quit", PaletteAction::Quit),
         ]
     }
@@ -184,6 +186,18 @@ pub enum ConfirmAction {
     PruneBuildCache,
     PruneAll,
     ApplyUpdate(String, String),
+}
+
+impl ConfirmAction {
+    /// Whether the action risks data loss and so should default to "No".
+    pub fn is_destructive(&self) -> bool {
+        matches!(
+            self,
+            ConfirmAction::RemoveContainer(..)
+                | ConfirmAction::PruneVolumes
+                | ConfirmAction::PruneAll
+        )
+    }
 }
 
 /// A UI action triggerable by a key or a mouse click.
@@ -462,6 +476,9 @@ pub struct App {
 
     /// Selection index per tab.
     selected: usize,
+    /// Remembered selection per list tab, restored on tab switch.
+    sel_images: usize,
+    sel_containers: usize,
 
     /// Sort column and direction (`true` = descending) for each list tab.
     sort_images: (SortKey, bool),
@@ -474,7 +491,7 @@ pub struct App {
 
     /// Scrollback (styled) for the logs / changelog overlay.
     overlay_view: Vec<Line<'static>>,
-    overlay_scroll: usize,
+    overlay_scroll: Cell<usize>,
     overlay_title: String,
 
     status_message: String,
@@ -523,12 +540,14 @@ pub async fn run(config: Config) -> Result<()> {
         containers: Vec::new(),
         usage: None,
         selected: 0,
+        sel_images: 0,
+        sel_containers: 0,
         sort_images: (SortKey::Name, false),
         sort_containers: (SortKey::Name, false),
         updates,
         stats: HashMap::new(),
         overlay_view: Vec::new(),
-        overlay_scroll: 0,
+        overlay_scroll: Cell::new(0),
         overlay_title: String::new(),
         status_message: "Loading…".to_string(),
         should_quit: false,
@@ -691,7 +710,11 @@ impl App {
         &self.overlay_view
     }
     pub fn overlay_scroll(&self) -> usize {
-        self.overlay_scroll
+        self.overlay_scroll.get()
+    }
+    /// Record the (clamped) overlay scroll position chosen during render.
+    pub fn set_overlay_scroll(&self, v: usize) {
+        self.overlay_scroll.set(v);
     }
     pub fn overlay_title(&self) -> &str {
         &self.overlay_title
@@ -716,6 +739,19 @@ impl App {
     /// Record the list scroll offset chosen during render.
     pub fn set_list_offset(&self, offset: usize) {
         self.list_offset.set(offset);
+    }
+
+    /// Whether select mode (mouse capture off) is active.
+    pub fn select_mode(&self) -> bool {
+        !self.mouse_enabled
+    }
+
+    /// Days left on an active deferral for `image`, if any.
+    pub fn deferred_days_left(&self, image: &str) -> Option<i64> {
+        self.state.deferred.get(image).and_then(|until| {
+            let secs = until.signed_duration_since(chrono::Utc::now()).num_seconds();
+            (secs > 0).then(|| secs / 86_400 + 1)
+        })
     }
 
     /// Palette actions whose label contains the (case-insensitive) query.
@@ -744,6 +780,12 @@ impl App {
             PaletteAction::GotoContainers => self.set_tab(Tab::Containers),
             PaletteAction::GotoSpace => self.set_tab(Tab::Space),
             PaletteAction::ApplySelected => self.apply_selected_update(),
+            PaletteAction::ClearDeferrals => {
+                let n = self.state.deferred.len();
+                self.state.deferred.clear();
+                let _ = self.state.save();
+                self.status_message = format!("cleared {n} deferral(s)");
+            }
             PaletteAction::Quit => self.should_quit = true,
         }
     }
@@ -830,13 +872,15 @@ impl App {
             }
             AppEvent::Logs(lines) => {
                 self.overlay_view = lines.into_iter().map(Line::from).collect();
-                self.overlay_scroll = self.overlay_view.len().saturating_sub(1);
+                // usize::MAX means "bottom"; the renderer clamps it to a full last page.
+                self.overlay_scroll.set(usize::MAX);
                 self.overlay = Overlay::Logs;
+                self.status_message = self.overlay_title.clone();
             }
             AppEvent::Changelog(title, releases) => {
                 self.overlay_title = title;
                 self.overlay_view = self.changelog_lines(&releases);
-                self.overlay_scroll = 0;
+                self.overlay_scroll.set(0);
                 self.overlay = Overlay::Changelog;
             }
             AppEvent::Stats(id, stats) => {
@@ -900,11 +944,11 @@ impl App {
             return Ok(());
         }
 
-        // Select mode toggle works everywhere except where 'y' means something else
-        // (confirmation dialogs, palette text entry).
+        // Select mode toggle. Only from the base view, where 'y' isn't text input
+        // or a menu key.
         if key.code == KeyCode::Char('y')
             && key.modifiers.is_empty()
-            && !matches!(self.overlay, Overlay::Confirm(_) | Overlay::Palette)
+            && self.overlay == Overlay::None
         {
             self.toggle_mouse_capture();
             return Ok(());
@@ -921,12 +965,10 @@ impl App {
                 self.should_quit = true;
             }
             (KeyCode::Tab, _) | (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
-                self.tab = self.tab.next();
-                self.selected = 0;
+                self.set_tab(self.tab.next());
             }
             (KeyCode::BackTab, _) => {
-                self.tab = self.tab.prev();
-                self.selected = 0;
+                self.set_tab(self.tab.prev());
             }
             (KeyCode::Char('1'), _) => self.set_tab(Tab::Images),
             (KeyCode::Char('2'), _) => self.set_tab(Tab::Containers),
@@ -943,7 +985,7 @@ impl App {
             }
             (KeyCode::Char('u'), _) => self.check_selected_update(),
             (KeyCode::Char('U'), _) => self.check_all_updates(),
-            (KeyCode::Enter, _) => self.overlay = Overlay::UpdateDetails,
+            (KeyCode::Enter, _) => self.open_details(),
             (KeyCode::Char('a'), _) => self.apply_selected_update(),
             (KeyCode::Char('L'), _) => self.open_logs(),
             (KeyCode::Char('w'), _) => self.open_changelog(),
@@ -960,7 +1002,10 @@ impl App {
             (KeyCode::Char('T'), _) => self.cycle_theme(),
             (KeyCode::Char('o'), _) => self.cycle_sort(),
             (KeyCode::Char('O'), _) => self.toggle_sort_dir(),
-            (KeyCode::Char('?'), _) => self.overlay = Overlay::Help,
+            (KeyCode::Char('?'), _) => {
+                self.overlay_scroll.set(0);
+                self.overlay = Overlay::Help;
+            }
             (KeyCode::Char(':'), _) => {
                 self.palette_query.clear();
                 self.palette_index = 0;
@@ -973,17 +1018,30 @@ impl App {
 
     async fn handle_overlay_key(&mut self, key: KeyEvent) -> Result<()> {
         match &self.overlay {
-            Overlay::Confirm(action) => match key.code {
-                KeyCode::Char('y') | KeyCode::Enter => {
-                    let action = action.clone();
-                    self.overlay = Overlay::None;
-                    self.run_confirmed(action);
+            Overlay::Confirm(action) => {
+                // Destructive actions require an explicit 'y'; Enter/Esc cancel so a
+                // stray double-Enter can't delete anything.
+                let destructive = action.is_destructive();
+                match key.code {
+                    KeyCode::Char('y') => {
+                        let action = action.clone();
+                        self.overlay = Overlay::None;
+                        self.run_confirmed(action);
+                    }
+                    KeyCode::Enter if !destructive => {
+                        let action = action.clone();
+                        self.overlay = Overlay::None;
+                        self.run_confirmed(action);
+                    }
+                    KeyCode::Char('n')
+                    | KeyCode::Esc
+                    | KeyCode::Char('q')
+                    | KeyCode::Enter => {
+                        self.overlay = Overlay::None;
+                    }
+                    _ => {}
                 }
-                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {
-                    self.overlay = Overlay::None;
-                }
-                _ => {}
-            },
+            }
             Overlay::Prune => match key.code {
                 KeyCode::Char('i') => {
                     self.overlay = Overlay::Confirm(ConfirmAction::PruneImages(false))
@@ -1010,14 +1068,19 @@ impl App {
                     self.overlay_view.clear();
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.overlay_scroll = self
-                        .overlay_scroll
-                        .saturating_add(1)
-                        .min(self.overlay_view.len().saturating_sub(1));
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(1));
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.overlay_scroll = self.overlay_scroll.saturating_sub(1);
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(1));
                 }
+                KeyCode::PageDown => {
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(10));
+                }
+                KeyCode::PageUp => {
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(10));
+                }
+                KeyCode::Home | KeyCode::Char('g') => self.set_overlay_scroll(0),
+                KeyCode::End | KeyCode::Char('G') => self.set_overlay_scroll(usize::MAX),
                 _ => {}
             },
             Overlay::UpdateDetails => match key.code {
@@ -1122,17 +1185,14 @@ impl App {
             }
             MouseEventKind::ScrollDown => {
                 if self.overlay_is_scrollable() {
-                    self.overlay_scroll = self
-                        .overlay_scroll
-                        .saturating_add(1)
-                        .min(self.overlay_view.len().saturating_sub(1));
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(1));
                 } else if self.overlay == Overlay::None {
                     self.move_selection(1);
                 }
             }
             MouseEventKind::ScrollUp => {
                 if self.overlay_is_scrollable() {
-                    self.overlay_scroll = self.overlay_scroll.saturating_sub(1);
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(1));
                 } else if self.overlay == Overlay::None {
                     self.move_selection(-1);
                 }
@@ -1151,7 +1211,7 @@ impl App {
             return;
         }
         if self.selected == i {
-            self.overlay = Overlay::UpdateDetails;
+            self.open_details();
         } else {
             self.selected = i;
         }
@@ -1166,7 +1226,7 @@ impl App {
             }
             UiAction::CheckSelected => self.check_selected_update(),
             UiAction::CheckAll => self.check_all_updates(),
-            UiAction::Details => self.overlay = Overlay::UpdateDetails,
+            UiAction::Details => self.open_details(),
             UiAction::Apply => self.apply_selected_update(),
             UiAction::StartStop => self.toggle_start_stop(),
             UiAction::Restart => self.restart_selected(),
@@ -1178,7 +1238,10 @@ impl App {
             UiAction::CycleTheme => self.cycle_theme(),
             UiAction::CycleSort => self.cycle_sort(),
             UiAction::ToggleMouse => self.toggle_mouse_capture(),
-            UiAction::Help => self.overlay = Overlay::Help,
+            UiAction::Help => {
+                self.overlay_scroll.set(0);
+                self.overlay = Overlay::Help;
+            }
             UiAction::OpenPalette => {
                 self.palette_query.clear();
                 self.palette_index = 0;
@@ -1220,8 +1283,26 @@ impl App {
 
     // ── Actions ────────────────────────────────────────────────────────────
     fn set_tab(&mut self, tab: Tab) {
+        // Remember the current tab's selection, then restore the target's.
+        match self.tab {
+            Tab::Images => self.sel_images = self.selected,
+            Tab::Containers => self.sel_containers = self.selected,
+            Tab::Space => {}
+        }
         self.tab = tab;
-        self.selected = 0;
+        self.selected = match tab {
+            Tab::Images => self.sel_images,
+            Tab::Containers => self.sel_containers,
+            Tab::Space => 0,
+        };
+        self.clamp_selection();
+    }
+
+    /// Open the update-details overlay for the selection, if there is one.
+    fn open_details(&mut self) {
+        if self.tab != Tab::Space && self.selected_image_ref().is_some() {
+            self.overlay = Overlay::UpdateDetails;
+        }
     }
 
     fn move_selection(&mut self, delta: i32) {
@@ -1402,10 +1483,10 @@ impl App {
     }
 
     fn spawn_stats_refresh(&self) {
-        // Sample stats for the selected running container only (cheap).
-        if let Some(c) = self.containers.get(self.selected) {
+        // Sample stats for every running container so all rows have live figures.
+        for c in &self.containers {
             if !c.is_running() {
-                return;
+                continue;
             }
             let client = self.client.clone();
             let tx = self.tx.clone();
@@ -1577,11 +1658,16 @@ impl App {
 
     fn defer_selected(&mut self) {
         if let Some(image) = self.selected_image_ref() {
-            // Defer for 30 days.
-            let until = chrono::Utc::now() + chrono::Duration::days(30);
-            self.state.deferred.insert(image.clone(), until);
-            let _ = self.state.save();
-            self.status_message = format!("deferred {image} for 30 days");
+            // Toggle: a second press lifts the deferral.
+            if self.state.deferred.remove(&image).is_some() {
+                let _ = self.state.save();
+                self.status_message = format!("un-deferred {image}");
+            } else {
+                let until = chrono::Utc::now() + chrono::Duration::days(30);
+                self.state.deferred.insert(image.clone(), until);
+                let _ = self.state.save();
+                self.status_message = format!("deferred {image} for 30 days");
+            }
         }
     }
 

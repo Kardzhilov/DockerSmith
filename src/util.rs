@@ -24,6 +24,46 @@ pub fn format_relative(dt: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
+/// Strip ANSI escape sequences and stray control characters from a line so it
+/// renders cleanly in the TUI (container logs often contain color codes and
+/// carriage returns that otherwise corrupt the display).
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.peek() {
+                // CSI sequence: consume until a final byte in 0x40..=0x7E.
+                Some('[') => {
+                    chars.next();
+                    while let Some(&c2) = chars.peek() {
+                        chars.next();
+                        if ('@'..='~').contains(&c2) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: consume until BEL.
+                Some(']') => {
+                    chars.next();
+                    while let Some(&c2) = chars.peek() {
+                        chars.next();
+                        if c2 == '\u{7}' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\t' => out.push(' '),
+            '\r' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// A parsed OCI image reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRef {
