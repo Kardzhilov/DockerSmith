@@ -4,7 +4,8 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Paragraph, Row, Table, Tabs, Wrap,
+    Block, Borders, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Table, TableState, Tabs, Wrap,
 };
 use ratatui::Frame;
 
@@ -22,6 +23,15 @@ fn push_region(regions: &mut Vec<ClickRegion>, x: u16, y: u16, width: u16, targe
             height: 1,
         },
         target,
+    });
+}
+
+/// Record an inert region over an overlay so clicks inside it neither act nor
+/// dismiss it; only clicks outside the overlay fall through to the dismiss path.
+fn push_overlay_backdrop(regions: &mut Vec<ClickRegion>, area: Rect) {
+    regions.push(ClickRegion {
+        rect: area,
+        target: ClickTarget::Inert,
     });
 }
 
@@ -50,14 +60,14 @@ pub fn draw(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
 
     match app.overlay() {
         Overlay::None => {}
-        Overlay::Help => draw_help(f, app),
+        Overlay::Help => draw_help(f, app, regions),
         Overlay::Prune => draw_prune_menu(f, app, regions),
         Overlay::Palette => draw_palette(f, app, regions),
         Overlay::UpdateDetails => draw_update_details(f, app, regions),
-        Overlay::ApplyProgress => draw_apply_progress(f, app),
-        Overlay::PruneProgress => draw_prune_progress(f, app),
+        Overlay::ApplyProgress => draw_apply_progress(f, app, regions),
+        Overlay::PruneProgress => draw_prune_progress(f, app, regions),
         Overlay::Confirm(action) => draw_confirm(f, app, action, regions),
-        Overlay::Logs | Overlay::Changelog => draw_scroll_overlay(f, app),
+        Overlay::Logs | Overlay::Changelog => draw_scroll_overlay(f, app, regions),
     }
 
     let _ = theme;
@@ -146,8 +156,12 @@ fn draw_images(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
     )
     .header(header)
     .block(list_block(theme, &format!(" Images ({}) ", app.images().len())));
-    f.render_widget(table, area);
-    record_rows(regions, area, app.images().len(), base);
+    let count = app.images().len();
+    let offset = list_offset(app, count, area);
+    let mut ts = TableState::default().with_offset(offset);
+    f.render_stateful_widget(table, area, &mut ts);
+    draw_list_scrollbar(f, area, count, offset);
+    record_rows(regions, area, count, offset, base);
     record_header(
         regions,
         area,
@@ -174,7 +188,7 @@ fn draw_containers(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<Click
         .enumerate()
         .map(|(i, c)| {
             let info = app.updates().get(&c.image).cloned();
-            let (cpu, mem) = match app.stats().get(&c.image) {
+            let (cpu, mem) = match app.stats().get(&c.id) {
                 Some(s) => (
                     format!("{:.1}", s.cpu_percent),
                     format!("{} ({:.0}%)", format_bytes(s.mem_usage), s.mem_percent()),
@@ -219,8 +233,12 @@ fn draw_containers(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<Click
         theme,
         &format!(" Containers ({}) ", app.containers().len()),
     ));
-    f.render_widget(table, area);
-    record_rows(regions, area, app.containers().len(), base);
+    let count = app.containers().len();
+    let offset = list_offset(app, count, area);
+    let mut ts = TableState::default().with_offset(offset);
+    f.render_stateful_widget(table, area, &mut ts);
+    draw_list_scrollbar(f, area, count, offset);
+    record_rows(regions, area, count, offset, base);
     record_header(
         regions,
         area,
@@ -285,23 +303,66 @@ fn record_header(
 }
 
 /// Record a clickable region for each visible table row.
-fn record_rows(regions: &mut Vec<ClickRegion>, area: Rect, count: usize, base: bool) {
+fn record_rows(regions: &mut Vec<ClickRegion>, area: Rect, count: usize, offset: usize, base: bool) {
     if !base {
         return;
     }
     // Inside the block border, a header row occupies the first line; data rows
     // follow. Visible data height = area height minus top border, header, bottom border.
-    let visible = area.height.saturating_sub(3) as usize;
+    let visible = list_visible_rows(area);
     let width = area.width.saturating_sub(2);
-    for i in 0..count.min(visible) {
+    for i in 0..visible {
+        let idx = offset + i;
+        if idx >= count {
+            break;
+        }
         push_region(
             regions,
             area.x + 1,
             area.y + 2 + i as u16,
             width,
-            ClickTarget::Row(i),
+            ClickTarget::Row(idx),
         );
     }
+}
+
+/// Data rows visible inside a list block (top border + header + bottom border removed).
+fn list_visible_rows(area: Rect) -> usize {
+    area.height.saturating_sub(3) as usize
+}
+
+/// Compute and record the scroll offset that keeps the selection in view.
+fn list_offset(app: &App, count: usize, area: Rect) -> usize {
+    let visible = list_visible_rows(area);
+    let sel = app.selected();
+    let mut offset = app.list_offset();
+    if sel < offset {
+        offset = sel;
+    } else if visible > 0 && sel >= offset + visible {
+        offset = sel + 1 - visible;
+    }
+    offset = offset.min(count.saturating_sub(visible));
+    app.set_list_offset(offset);
+    offset
+}
+
+/// Draw a vertical scrollbar on the block's right border when the list overflows.
+fn draw_list_scrollbar(f: &mut Frame, area: Rect, count: usize, offset: usize) {
+    let visible = list_visible_rows(area);
+    if count <= visible {
+        return;
+    }
+    let track = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: area.height.saturating_sub(2),
+    };
+    let mut state = ScrollbarState::new(count).position(offset);
+    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None);
+    f.render_stateful_widget(bar, track, &mut state);
 }
 
 fn draw_space(f: &mut Frame, app: &App, area: Rect) {
@@ -481,7 +542,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
 
 // ── Overlays ───────────────────────────────────────────────────────────────
 
-fn draw_help(f: &mut Frame, app: &App) {
+fn draw_help(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     let theme = app.theme();
     let text = vec![
         Line::from(Span::styled(
@@ -509,6 +570,7 @@ fn draw_help(f: &mut Frame, app: &App) {
     ];
     let area = centered_rect(64, 60, f.area());
     f.render_widget(Clear, area);
+    push_overlay_backdrop(regions, area);
     let p = Paragraph::new(text)
         .block(overlay_block(theme, " Help "))
         .wrap(Wrap { trim: true });
@@ -548,6 +610,7 @@ fn draw_prune_menu(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
 
     let area = centered_rect(50, 45, f.area());
     f.render_widget(Clear, area);
+    push_overlay_backdrop(regions, area);
     f.render_widget(
         Paragraph::new(text).block(overlay_block(theme, " Prune ")),
         area,
@@ -598,6 +661,7 @@ fn draw_palette(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     }
     let area = centered_rect(60, 60, f.area());
     f.render_widget(Clear, area);
+    push_overlay_backdrop(regions, area);
     f.render_widget(
         Paragraph::new(lines).block(overlay_block(theme, " Command palette ")),
         area,
@@ -651,6 +715,7 @@ fn draw_confirm(f: &mut Frame, app: &App, action: &ConfirmAction, regions: &mut 
     ];
     let area = centered_rect(56, 22, f.area());
     f.render_widget(Clear, area);
+    push_overlay_backdrop(regions, area);
     f.render_widget(
         Paragraph::new(text)
             .alignment(Alignment::Center)
@@ -665,10 +730,11 @@ fn draw_confirm(f: &mut Frame, app: &App, action: &ConfirmAction, regions: &mut 
     push_region(regions, center + 3, btn_y, 6, ClickTarget::Action(UiAction::ConfirmNo));
 }
 
-fn draw_scroll_overlay(f: &mut Frame, app: &App) {
+fn draw_scroll_overlay(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     let theme = app.theme();
     let area = centered_rect(84, 80, f.area());
     f.render_widget(Clear, area);
+    push_overlay_backdrop(regions, area);
 
     let visible_height = area.height.saturating_sub(2) as usize;
     let start = app
@@ -752,6 +818,7 @@ fn draw_update_details(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
     let theme = app.theme();
     let area = centered_rect(66, 55, f.area());
     f.render_widget(Clear, area);
+    push_overlay_backdrop(regions, area);
 
     let Some((image, info)) = app.selected_update() else {
         f.render_widget(
@@ -760,7 +827,6 @@ fn draw_update_details(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
         );
         return;
     };
-
     let label = |s: &str| Span::styled(format!("{s:<10}"), Style::default().fg(theme.secondary));
     let val = |s: String, c: ratatui::style::Color| Span::styled(s, Style::default().fg(c));
     let dash = "—".to_string();
@@ -872,13 +938,14 @@ fn draw_update_details(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
 
 
 /// The live progress overlay for an in-flight container update.
-fn draw_apply_progress(f: &mut Frame, app: &App) {
+fn draw_apply_progress(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     let theme = app.theme();
     let Some(a) = app.apply() else {
         return;
     };
     let area = centered_rect(70, 76, f.area());
     f.render_widget(Clear, area);
+    push_overlay_backdrop(regions, area);
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::styled(
@@ -967,13 +1034,14 @@ fn draw_apply_progress(f: &mut Frame, app: &App) {
     );
 }
 
-fn draw_prune_progress(f: &mut Frame, app: &App) {
+fn draw_prune_progress(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     let theme = app.theme();
     let Some(p) = app.prune() else {
         return;
     };
     let area = centered_rect(64, 50, f.area());
     f.render_widget(Clear, area);
+    push_overlay_backdrop(regions, area);
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::styled(

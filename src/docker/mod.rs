@@ -43,10 +43,9 @@ impl DockerClient {
             Docker::connect_with_http(endpoint, 120, API_DEFAULT_VERSION)
                 .with_context(|| format!("connecting to {endpoint}"))?
         } else if endpoint.starts_with("ssh://") {
-            // bollard's default connector understands ssh:// via DOCKER_HOST when the
-            // `ssh` feature is enabled; point it at this endpoint.
-            std::env::set_var("DOCKER_HOST", endpoint);
-            Docker::connect_with_defaults()
+            // Connect over ssh explicitly rather than via the process-global
+            // DOCKER_HOST env var, which would leak into every later connection.
+            Docker::connect_with_ssh(endpoint, 120, API_DEFAULT_VERSION)
                 .with_context(|| format!("connecting over ssh to {endpoint}"))?
         } else {
             return Err(anyhow!("unsupported Docker endpoint: {endpoint}"));
@@ -216,6 +215,9 @@ impl DockerClient {
                 }
                 None => UpdateStatus::Error("registry returned no digest".to_string()),
             },
+            // A not-found / unauthorized manifest means the image isn't pullable
+            // from a registry (e.g. locally built), not a real error to alarm about.
+            Err(e) if is_not_in_registry(&e.to_string()) => UpdateStatus::LocalOnly,
             Err(e) => UpdateStatus::Error(format!("{e}")),
         };
 
@@ -617,6 +619,18 @@ fn split_ref_for_pull(image: &str) -> (String, String) {
         }
     }
     (image.to_string(), "latest".to_string())
+}
+
+/// Whether a registry error means "this image isn't in a registry" (locally
+/// built / never pushed) rather than a genuine failure worth surfacing.
+fn is_not_in_registry(err: &str) -> bool {
+    let e = err.to_lowercase();
+    e.contains("404")
+        || e.contains("not found")
+        || e.contains("no such")
+        || e.contains("manifest unknown")
+        || e.contains("401")
+        || e.contains("unauthorized")
 }
 
 /// Whether a string is a bare image id rather than a `repo:tag` reference.

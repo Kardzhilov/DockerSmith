@@ -2,6 +2,7 @@
 
 mod ui;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Stdout};
 use std::time::Duration;
@@ -225,6 +226,9 @@ pub enum ClickTarget {
     Action(UiAction),
     /// A column header; clicking sorts by that column.
     Header(SortKey),
+    /// A non-interactive region (e.g. an overlay backdrop) that absorbs clicks
+    /// so they neither act nor dismiss the overlay.
+    Inert,
 }
 
 /// A rectangular hit region recorded during rendering.
@@ -492,6 +496,9 @@ pub struct App {
     /// Whether mouse capture is on. Turning it off lets the terminal select text.
     mouse_enabled: bool,
 
+    /// Row scroll offset of the active list, written during render.
+    list_offset: Cell<usize>,
+
     tx: UnboundedSender<AppEvent>,
 }
 
@@ -531,6 +538,7 @@ pub async fn run(config: Config) -> Result<()> {
         prune: None,
         regions: Vec::new(),
         mouse_enabled: true,
+        list_offset: Cell::new(0),
         config,
         tx: tx.clone(),
     };
@@ -571,26 +579,39 @@ pub async fn run(config: Config) -> Result<()> {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await; // consume the immediate first tick (no startup spam)
+            // Latest version already notified per image, so the same update isn't
+            // re-announced on every interval.
+            let mut notified: HashMap<String, String> = HashMap::new();
             loop {
                 ticker.tick().await;
+                // Reload state each tick so runtime deferrals are respected.
+                let state = State::load();
                 let containers = client.list_containers(true).await.unwrap_or_default();
-                let mut updated = Vec::new();
+                let mut fresh = Vec::new();
                 for c in &containers {
+                    if state.is_deferred(&c.image) {
+                        continue;
+                    }
                     let info = client.check_update_detailed(&c.image_id, &c.image).await;
-                    if info.status == UpdateStatus::UpdateAvailable {
-                        updated.push(format!("{} ({})", c.name, c.image));
-                        let _ = scheduler_tx
-                            .send(AppEvent::UpdateResult(c.image.clone(), info));
+                    if info.status != UpdateStatus::UpdateAvailable {
+                        continue;
+                    }
+                    let _ = scheduler_tx
+                        .send(AppEvent::UpdateResult(c.image.clone(), info.clone()));
+                    let signature = info.latest_label().unwrap_or_default();
+                    if notified.get(&c.image) != Some(&signature) {
+                        notified.insert(c.image.clone(), signature);
+                        fresh.push(format!("{} ({})", c.name, c.image));
                     }
                 }
-                if !updated.is_empty() {
+                if !fresh.is_empty() {
                     if let Some(url) = &notify_url {
-                        let body = updated.join("\n");
+                        let body = fresh.join("\n");
                         let _ = crate::notify::notify(url, "Docker updates available", &body).await;
                     }
                     let _ = scheduler_tx.send(AppEvent::Message(format!(
-                        "scheduler: {} update(s) available",
-                        updated.len()
+                        "scheduler: {} new update(s) available",
+                        fresh.len()
                     )));
                 }
             }
@@ -686,6 +707,15 @@ impl App {
     }
     pub fn palette_index(&self) -> usize {
         self.palette_index
+    }
+
+    /// The list scroll offset recorded at the last render.
+    pub fn list_offset(&self) -> usize {
+        self.list_offset.get()
+    }
+    /// Record the list scroll offset chosen during render.
+    pub fn set_list_offset(&self, offset: usize) {
+        self.list_offset.set(offset);
     }
 
     /// Palette actions whose label contains the (case-insensitive) query.
@@ -809,8 +839,8 @@ impl App {
                 self.overlay_scroll = 0;
                 self.overlay = Overlay::Changelog;
             }
-            AppEvent::Stats(image, stats) => {
-                self.stats.insert(image, stats);
+            AppEvent::Stats(id, stats) => {
+                self.stats.insert(id, stats);
             }
             AppEvent::Apply(progress) => {
                 let mut finished = false;
@@ -861,6 +891,12 @@ impl App {
 
     async fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
         if key.kind == KeyEventKind::Release {
+            return Ok(());
+        }
+
+        // Ctrl+C always quits, even from text entry or an overlay.
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
             return Ok(());
         }
 
@@ -1038,7 +1074,7 @@ impl App {
                         self.palette_index = (self.palette_index + len - 1) % len;
                     }
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.palette_query.push(c);
                     self.palette_index = 0;
                 }
@@ -1064,6 +1100,7 @@ impl App {
                     Some(ClickTarget::Row(i)) => self.click_row(i),
                     Some(ClickTarget::Action(a)) => self.run_ui_action(a),
                     Some(ClickTarget::Header(key)) => self.sort_by(key),
+                    Some(ClickTarget::Inert) => {}
                     None => {
                         // A click outside every hit region dismisses a dismissable
                         // overlay (confirmations and in-flight updates must not be
@@ -1288,13 +1325,13 @@ impl App {
                 SortKey::Image => a.image.to_lowercase().cmp(&b.image.to_lowercase()),
                 SortKey::State => a.state.cmp(&b.state),
                 SortKey::Cpu => {
-                    let ca = stats.get(&a.image).map(|s| s.cpu_percent).unwrap_or(-1.0);
-                    let cb = stats.get(&b.image).map(|s| s.cpu_percent).unwrap_or(-1.0);
+                    let ca = stats.get(&a.id).map(|s| s.cpu_percent).unwrap_or(-1.0);
+                    let cb = stats.get(&b.id).map(|s| s.cpu_percent).unwrap_or(-1.0);
                     ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
                 }
                 SortKey::Mem => {
-                    let ma = stats.get(&a.image).map(|s| s.mem_usage).unwrap_or(-1);
-                    let mb = stats.get(&b.image).map(|s| s.mem_usage).unwrap_or(-1);
+                    let ma = stats.get(&a.id).map(|s| s.mem_usage).unwrap_or(-1);
+                    let mb = stats.get(&b.id).map(|s| s.mem_usage).unwrap_or(-1);
                     ma.cmp(&mb)
                 }
                 SortKey::Update => {
@@ -1360,14 +1397,7 @@ impl App {
         let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let images = client.list_images(false).await.unwrap_or_default();
-            let containers = client.list_containers(true).await.unwrap_or_default();
-            let usage = client.disk_usage().await.unwrap_or_default();
-            let _ = tx.send(AppEvent::Reloaded(ReloadData {
-                images,
-                containers,
-                usage,
-            }));
+            reload_into(&client, &tx).await;
         });
     }
 
@@ -1380,10 +1410,9 @@ impl App {
             let client = self.client.clone();
             let tx = self.tx.clone();
             let id = c.id.clone();
-            let image = c.image.clone();
             tokio::spawn(async move {
                 if let Ok(stats) = client.stats_once(&id).await {
-                    let _ = tx.send(AppEvent::Stats(image, stats));
+                    let _ = tx.send(AppEvent::Stats(id.clone(), stats));
                 }
             });
         }
@@ -1497,6 +1526,8 @@ impl App {
             let id = c.id.clone();
             let name = c.name.clone();
             let running = c.is_running();
+            self.status_message =
+                format!("{} {name}…", if running { "stopping" } else { "starting" });
             tokio::spawn(async move {
                 let result = if running {
                     client.stop_container(&id).await
@@ -1508,8 +1539,8 @@ impl App {
                     Err(e) => format!("error: {e}"),
                 };
                 let _ = tx.send(AppEvent::Message(msg));
+                reload_into(&client, &tx).await;
             });
-            self.schedule_reload();
         }
     }
 
@@ -1522,14 +1553,15 @@ impl App {
             let tx = self.tx.clone();
             let id = c.id.clone();
             let name = c.name.clone();
+            self.status_message = format!("restarting {name}…");
             tokio::spawn(async move {
                 let msg = match client.restart_container(&id).await {
                     Ok(_) => format!("restarted {name}"),
                     Err(e) => format!("error: {e}"),
                 };
                 let _ = tx.send(AppEvent::Message(msg));
+                reload_into(&client, &tx).await;
             });
-            self.schedule_reload();
         }
     }
 
@@ -1558,14 +1590,15 @@ impl App {
         let tx = self.tx.clone();
         match action {
             ConfirmAction::RemoveContainer(id, name) => {
+                self.status_message = format!("removing {name}…");
                 tokio::spawn(async move {
                     let msg = match client.remove_container(&id).await {
                         Ok(_) => format!("removed {name}"),
                         Err(e) => format!("error: {e}"),
                     };
                     let _ = tx.send(AppEvent::Message(msg));
+                    reload_into(&client, &tx).await;
                 });
-                self.schedule_reload();
             }
             ConfirmAction::PruneImages(all) => {
                 self.start_prune("Pruning images", vec![PruneKind::Images(all)]);
@@ -1630,23 +1663,6 @@ impl App {
         });
     }
 
-    /// Trigger a reload shortly after a mutating action so the UI catches up.
-    fn schedule_reload(&self) {
-        let client = self.client.clone();
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            let images = client.list_images(false).await.unwrap_or_default();
-            let containers = client.list_containers(true).await.unwrap_or_default();
-            let usage = client.disk_usage().await.unwrap_or_default();
-            let _ = tx.send(AppEvent::Reloaded(ReloadData {
-                images,
-                containers,
-                usage,
-            }));
-        });
-    }
-
     /// Drop cached update results whose local image id has since changed.
     fn invalidate_stale_updates(&mut self) {
         let mut id_by_ref: HashMap<String, String> = HashMap::new();
@@ -1706,6 +1722,18 @@ impl App {
         }
         lines
     }
+}
+
+/// Fetch fresh daemon data and push it to the UI as a reload.
+async fn reload_into(client: &DockerClient, tx: &UnboundedSender<AppEvent>) {
+    let images = client.list_images(false).await.unwrap_or_default();
+    let containers = client.list_containers(true).await.unwrap_or_default();
+    let usage = client.disk_usage().await.unwrap_or_default();
+    let _ = tx.send(AppEvent::Reloaded(ReloadData {
+        images,
+        containers,
+        usage,
+    }));
 }
 
 /// Enter raw mode + alternate screen with mouse capture.

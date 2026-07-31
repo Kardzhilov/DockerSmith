@@ -27,7 +27,15 @@ pub async fn run(token: Option<&str>) -> Result<()> {
     };
 
     let latest_tag = latest.tag_name.trim_start_matches('v');
-    if latest_tag == current {
+    // Only update when the release is strictly newer. Guards against the binary
+    // re-downloading itself forever when versions are equal or the local build
+    // predates the release scheme.
+    if let (Some(l), Some(c)) = (parse_version(latest_tag), parse_version(current)) {
+        if l <= c {
+            println!("Already up to date ({current}).");
+            return Ok(());
+        }
+    } else if latest_tag == current {
         println!("Already up to date ({current}).");
         return Ok(());
     }
@@ -70,6 +78,16 @@ pub async fn run(token: Option<&str>) -> Result<()> {
     std::fs::rename(&tmp, &exe).context("replacing current executable")?;
     println!("Updated to {latest_tag}. Restart DockerSmith to use it.");
     Ok(())
+}
+
+/// Parse a `major.minor.patch` version (ignoring any `-pre`/`+build` suffix).
+fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.trim_start_matches('v').split(['-', '+']).next()?;
+    let mut it = core.split('.');
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next().unwrap_or("0").parse().ok()?;
+    let patch = it.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
 }
 
 /// The Rust target triple this binary was built for.
