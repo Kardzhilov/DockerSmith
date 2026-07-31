@@ -53,18 +53,44 @@ pub async fn run(token: Option<&str>) -> Result<()> {
     let client = reqwest::Client::builder()
         .user_agent("dockersmith")
         .build()?;
-    let resp = client.get(&asset_url).send().await.context("downloading asset")?;
+    let resp = client
+        .get(&asset_url)
+        .send()
+        .await
+        .context("downloading asset")?;
     if !resp.status().is_success() {
         anyhow::bail!("no prebuilt asset for {target} ({})", resp.status());
     }
     let bytes = resp.bytes().await.context("reading asset bytes")?;
 
+    // Verify the download against the published `<asset>.sha256` before installing.
+    let sums_url = format!("{asset_url}.sha256");
+    match client.get(&sums_url).send().await {
+        Ok(r) if r.status().is_success() => {
+            let text = r.text().await.context("reading checksum")?;
+            let expected = text.split_whitespace().next().unwrap_or("").to_lowercase();
+            let actual = sha256_hex(&bytes);
+            if expected.is_empty() {
+                anyhow::bail!("published checksum was empty; aborting");
+            }
+            if expected != actual {
+                anyhow::bail!("checksum mismatch (expected {expected}, got {actual}); aborting");
+            }
+            println!("Checksum verified.");
+        }
+        _ => anyhow::bail!(
+            "no checksum published for {asset_name}; aborting for safety. \
+             Releases published before checksum support cannot be auto-updated — \
+             download the binary manually from the releases page instead."
+        ),
+    }
+
     // Write to a temp file beside the current executable, then rename over it.
     let exe = std::env::current_exe().context("locating current executable")?;
     let tmp = exe.with_extension("new");
     {
-        let mut f = std::fs::File::create(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
         f.write_all(&bytes)?;
         f.flush()?;
         #[cfg(unix)]
@@ -78,6 +104,18 @@ pub async fn run(token: Option<&str>) -> Result<()> {
     std::fs::rename(&tmp, &exe).context("replacing current executable")?;
     println!("Updated to {latest_tag}. Restart DockerSmith to use it.");
     Ok(())
+}
+
+/// Lowercase hex SHA-256 of a byte slice.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Parse a `major.minor.patch` version (ignoring any `-pre`/`+build` suffix).

@@ -25,13 +25,21 @@ pub struct DockerClient {
 impl DockerClient {
     /// Connect to the local daemon (socket / named pipe) with version negotiation.
     pub async fn connect_local() -> Result<Self> {
-        let docker = Docker::connect_with_local_defaults()
-            .context("connecting to local Docker daemon")?;
+        let docker =
+            Docker::connect_with_local_defaults().context("connecting to local Docker daemon")?;
         let docker = docker
             .negotiate_version()
             .await
             .context("negotiating Docker API version")?;
         Ok(Self { docker })
+    }
+
+    /// Build a client without contacting a daemon, for render/unit tests.
+    #[cfg(test)]
+    pub(crate) fn offline() -> Self {
+        Self {
+            docker: Docker::connect_with_local_defaults().expect("construct offline docker client"),
+        }
     }
 
     /// Connect to an arbitrary endpoint: `unix://`, `tcp://`, `http://`, or `ssh://`.
@@ -70,9 +78,7 @@ impl DockerClient {
         Ok(images
             .into_iter()
             .map(|i| {
-                let version = crate::registry::VERSION_LABELS
-                    .iter()
-                    .find_map(|k| i.labels.get(*k).filter(|v| !v.is_empty()).cloned());
+                let version = crate::registry::version_from_str_map(&i.labels);
                 ImageInfo {
                     id: i.id,
                     repo_tags: i.repo_tags,
@@ -174,11 +180,7 @@ impl DockerClient {
             .config
             .as_ref()
             .and_then(|c| c.labels.as_ref())
-            .and_then(|labels| {
-                crate::registry::VERSION_LABELS
-                    .iter()
-                    .find_map(|k| labels.get(*k).filter(|v| !v.is_empty()).cloned())
-            });
+            .and_then(crate::registry::version_from_str_map);
 
         let repo_digests = local.repo_digests.clone().unwrap_or_default();
 
@@ -306,7 +308,10 @@ impl DockerClient {
 
     /// Take a single CPU/memory stats sample for a container.
     pub async fn stats_once(&self, id: &str) -> Result<ContainerStats> {
-        let options = StatsOptionsBuilder::default().stream(false).one_shot(true).build();
+        let options = StatsOptionsBuilder::default()
+            .stream(false)
+            .one_shot(true)
+            .build();
         let mut stream = self.docker.stats(id, Some(options));
         if let Some(item) = stream.next().await {
             let s = item?;
@@ -437,10 +442,18 @@ impl DockerClient {
             .trim_start_matches('/')
             .to_string();
         if name.is_empty() {
-            fail!(report, St::Inspect, "could not determine container name".to_string());
+            fail!(
+                report,
+                St::Inspect,
+                "could not determine container name".to_string()
+            );
         }
         let Some(config) = inspect.config.clone() else {
-            fail!(report, St::Inspect, "container has no config to preserve".to_string());
+            fail!(
+                report,
+                St::Inspect,
+                "container has no config to preserve".to_string()
+            );
         };
         let host_config = inspect.host_config.clone();
         let networks = inspect.network_settings.and_then(|n| n.networks);
@@ -481,7 +494,9 @@ impl DockerClient {
             .docker
             .rename_container(
                 id,
-                RenameContainerOptionsBuilder::default().name(&backup).build(),
+                RenameContainerOptionsBuilder::default()
+                    .name(&backup)
+                    .build(),
             )
             .await
         {
@@ -540,7 +555,51 @@ impl DockerClient {
         }
         report(Stage(St::Start, SS::Done));
 
-        // 7. Remove the old backup container.
+        // 7. Verify the new container stays up before discarding the backup. If the
+        //    image defines a healthcheck, wait for it to report `healthy`; otherwise
+        //    just confirm it is still running after a short grace period. Roll back
+        //    on failure (catch immediate crash-loops).
+        report(Stage(St::Verify, SS::Start));
+        let has_healthcheck = self
+            .docker
+            .inspect_container(&created.id, None::<InspectContainerOptions>)
+            .await
+            .ok()
+            .and_then(|i| i.config)
+            .and_then(|c| c.healthcheck)
+            .and_then(|h| h.test)
+            .map(|t| !t.is_empty() && t != ["NONE"])
+            .unwrap_or(false);
+        let healthy = if has_healthcheck {
+            self.wait_for_health(&created.id).await
+        } else {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            match self
+                .docker
+                .inspect_container(&created.id, None::<InspectContainerOptions>)
+                .await
+            {
+                Ok(info) => info.state.as_ref().and_then(|s| s.running).unwrap_or(false),
+                Err(_) => false,
+            }
+        };
+        if !healthy {
+            report(Log(
+                "new container did not stay healthy after start".to_string()
+            ));
+            let _ = self
+                .docker
+                .remove_container(&created.id, Some(force_remove.clone()))
+                .await;
+            rollback!(
+                report,
+                St::Verify,
+                "new container failed health verification — rolled back".to_string()
+            );
+        }
+        report(Stage(St::Verify, SS::Done));
+
+        // 8. Remove the old backup container.
         report(Stage(St::Cleanup, SS::Start));
         let _ = self
             .docker
@@ -550,6 +609,140 @@ impl DockerClient {
 
         report(Stage(St::Done, SS::Done));
         Ok(())
+    }
+
+    /// Poll a container's healthcheck until it reports healthy/unhealthy, it stops
+    /// running, or a 30-second timeout elapses. A container still "starting" at the
+    /// deadline is accepted (it is up, just slow to report). Returns `false` only on
+    /// an explicit unhealthy status or if the container stopped.
+    async fn wait_for_health(&self, id: &str) -> bool {
+        use bollard::models::HealthStatusEnum;
+        use bollard::query_parameters::InspectContainerOptions;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let state = match self
+                .docker
+                .inspect_container(id, None::<InspectContainerOptions>)
+                .await
+            {
+                Ok(info) => info.state,
+                Err(_) => return false,
+            };
+            if !state.as_ref().and_then(|s| s.running).unwrap_or(false) {
+                return false;
+            }
+            match state
+                .as_ref()
+                .and_then(|s| s.health.as_ref())
+                .and_then(|h| h.status)
+            {
+                Some(HealthStatusEnum::HEALTHY) => return true,
+                Some(HealthStatusEnum::UNHEALTHY) => return false,
+                _ => {
+                    if std::time::Instant::now() >= deadline {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove an image by id or reference. Returns an error if a container uses it.
+    pub async fn remove_image(&self, image: &str) -> Result<()> {
+        self.docker
+            .remove_image(
+                image,
+                None::<bollard::query_parameters::RemoveImageOptions>,
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Inspect a container and return `(label, value)` detail pairs for a details pane.
+    pub async fn container_details(&self, id: &str) -> Result<Vec<(String, String)>> {
+        use bollard::query_parameters::InspectContainerOptions;
+        let c = self
+            .docker
+            .inspect_container(id, None::<InspectContainerOptions>)
+            .await?;
+
+        let mut out: Vec<(String, String)> = Vec::new();
+        if let Some(image) = c.config.as_ref().and_then(|cfg| cfg.image.clone()) {
+            out.push(("image".to_string(), image));
+        }
+        if let Some(state) = &c.state {
+            let status = state
+                .status
+                .as_ref()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            out.push(("state".to_string(), status));
+        }
+        if let Some(created) = &c.created {
+            out.push(("created".to_string(), created.chars().take(19).collect()));
+        }
+
+        if let Some(host) = &c.host_config {
+            if let Some(policy) = host.restart_policy.as_ref().and_then(|p| p.name.as_ref()) {
+                out.push(("restart".to_string(), format!("{policy:?}").to_lowercase()));
+            }
+        }
+
+        // Ports.
+        let mut ports: Vec<String> = Vec::new();
+        if let Some(map) = c.network_settings.as_ref().and_then(|n| n.ports.as_ref()) {
+            for (container_port, bindings) in map {
+                if let Some(binds) = bindings {
+                    for b in binds {
+                        // An empty host IP means "all interfaces"; show 0.0.0.0.
+                        let host_ip = match b.host_ip.as_deref() {
+                            Some(ip) if !ip.is_empty() => ip,
+                            _ => "0.0.0.0",
+                        };
+                        let host_port = b.host_port.clone().unwrap_or_default();
+                        ports.push(format!("{host_ip}:{host_port} → {container_port}"));
+                    }
+                } else {
+                    ports.push(container_port.clone());
+                }
+            }
+        }
+        if !ports.is_empty() {
+            out.push(("ports".to_string(), ports.join(", ")));
+        }
+
+        // Mounts.
+        let mounts: Vec<String> = c
+            .mounts
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+                let src = m.source.unwrap_or_default();
+                let dst = m.destination.unwrap_or_default();
+                if src.is_empty() {
+                    dst
+                } else {
+                    format!("{src} → {dst}")
+                }
+            })
+            .collect();
+        if !mounts.is_empty() {
+            out.push(("mounts".to_string(), mounts.join("\n")));
+        }
+
+        // Networks.
+        let networks: Vec<String> = c
+            .network_settings
+            .and_then(|n| n.networks)
+            .map(|n| n.into_keys().collect())
+            .unwrap_or_default();
+        if !networks.is_empty() {
+            out.push(("networks".to_string(), networks.join(", ")));
+        }
+
+        Ok(out)
     }
 }
 

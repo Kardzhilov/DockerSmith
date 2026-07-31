@@ -12,7 +12,10 @@ pub fn format_bytes(bytes: i64) -> String {
 
 /// Format a past timestamp as a short relative string (e.g. `3h ago`).
 pub fn format_relative(dt: chrono::DateTime<chrono::Utc>) -> String {
-    let secs = chrono::Utc::now().signed_duration_since(dt).num_seconds().max(0);
+    let secs = chrono::Utc::now()
+        .signed_duration_since(dt)
+        .num_seconds()
+        .max(0);
     if secs < 60 {
         format!("{secs}s ago")
     } else if secs < 3600 {
@@ -201,5 +204,13 @@ mod tests {
     fn formats_bytes_readably() {
         assert_eq!(format_bytes(0), "0 B");
         assert!(format_bytes(1_500_000_000).contains("GB"));
+    }
+
+    #[test]
+    fn strips_ansi_and_control_chars() {
+        assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m"), "red");
+        assert_eq!(strip_ansi("a\rb"), "ab");
+        assert_eq!(strip_ansi("tab\tsep"), "tab sep");
+        assert_eq!(strip_ansi("plain"), "plain");
     }
 }

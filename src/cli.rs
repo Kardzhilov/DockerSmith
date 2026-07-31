@@ -39,6 +39,8 @@ pub enum Command {
     },
     /// Verify Docker connectivity and environment, then exit.
     Doctor,
+    /// Send a test notification to the configured ntfy/webhook URL.
+    NotifyTest,
     /// Check for a newer DockerSmith release and update the binary in place.
     SelfUpdate,
 }
@@ -63,7 +65,10 @@ pub async fn run_check(cfg: Config, host: Option<String>) -> Result<()> {
     let client = connect(&cfg, host).await?;
     let containers = client.list_containers(true).await?;
 
-    println!("Checking {} container(s) for updates...\n", containers.len());
+    println!(
+        "Checking {} container(s) for updates...\n",
+        containers.len()
+    );
 
     let mut updates = 0usize;
     for c in &containers {
@@ -131,7 +136,10 @@ pub async fn run_space(cfg: Config, host: Option<String>) -> Result<()> {
         format_bytes(usage.build_cache_reclaimable)
     );
     println!();
-    println!("Total reclaimable: {}", format_bytes(usage.total_reclaimable()));
+    println!(
+        "Total reclaimable: {}",
+        format_bytes(usage.total_reclaimable())
+    );
     Ok(())
 }
 
@@ -185,10 +193,30 @@ pub async fn run_doctor(cfg: Config) -> Result<()> {
         match DockerClient::connect(&h.endpoint).await {
             Ok(client) => match client.version().await {
                 Ok(v) => println!("  [ok] host '{}' reachable (API {v})", h.name),
-                Err(e) => println!("  [!!] host '{}' connect ok but version failed: {e}", h.name),
+                Err(e) => println!(
+                    "  [!!] host '{}' connect ok but version failed: {e}",
+                    h.name
+                ),
             },
             Err(e) => println!("  [!!] host '{}' unreachable: {e}", h.name),
         }
     }
+    Ok(())
+}
+
+/// `dockersmith notify-test`
+pub async fn run_notify_test(cfg: Config) -> Result<()> {
+    let Some(url) = cfg.notify.url.as_deref() else {
+        anyhow::bail!("no notify URL configured (set [notify] url in config.toml)");
+    };
+    println!("Sending test notification to {url} …");
+    crate::notify::notify(
+        url,
+        cfg.notify.kind,
+        "DockerSmith test",
+        "If you can read this, notifications are configured correctly.",
+    )
+    .await?;
+    println!("Sent.");
     Ok(())
 }

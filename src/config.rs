@@ -25,12 +25,28 @@ pub struct HostConfig {
     pub endpoint: String,
 }
 
+/// How to format an outgoing notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyKind {
+    /// Infer from the URL (ntfy if it contains "ntfy", else a JSON webhook).
+    #[default]
+    Auto,
+    /// ntfy topic: POST the body with a `Title` header.
+    Ntfy,
+    /// Generic JSON webhook: POST `{title, message}`.
+    Webhook,
+}
+
 /// Notification settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NotifyConfig {
     /// Optional ntfy topic URL (e.g. `https://ntfy.sh/my-topic`) or generic webhook.
     #[serde(default)]
     pub url: Option<String>,
+    /// How to format the request. Defaults to auto-detection from the URL.
+    #[serde(default)]
+    pub kind: NotifyKind,
 }
 
 /// Scheduled background update checks.
@@ -79,6 +95,10 @@ pub struct Config {
     /// GitHub token for higher changelog API rate limits (optional).
     #[serde(default)]
     pub github_token: Option<String>,
+
+    /// Run a full update check automatically on launch.
+    #[serde(default)]
+    pub check_on_start: bool,
 }
 
 fn default_theme() -> String {
@@ -93,6 +113,7 @@ impl Default for Config {
             notify: NotifyConfig::default(),
             schedule: ScheduleConfig::default(),
             github_token: None,
+            check_on_start: false,
         }
     }
 }
@@ -119,8 +140,8 @@ impl Config {
         }
         let text = fs::read_to_string(&path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let cfg: Config = toml::from_str(&text)
-            .with_context(|| format!("parsing config {}", path.display()))?;
+        let cfg: Config =
+            toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
         Ok(cfg)
     }
 
@@ -137,6 +158,11 @@ impl Config {
 }
 
 /// Mutable runtime state, persisted separately from user config.
+///
+/// All maps are keyed by image reference only, so they are shared across hosts:
+/// deferring `nginx:latest` on one host also defers it on every other configured
+/// host. This is intentional — registry state (available tags, digests) is
+/// host-independent — but note there is currently no per-host override.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
     /// image reference -> time until which updates are deferred/ignored.

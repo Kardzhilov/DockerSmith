@@ -5,7 +5,7 @@ mod ui;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{
@@ -137,8 +137,19 @@ pub enum Overlay {
     ApplyProgress,
     /// Live progress of an in-flight prune operation.
     PruneProgress,
+    /// A single-line text input (e.g. pinning a changelog source).
+    Input,
+    /// Inspect details for the selected container.
+    ContainerInfo,
     /// A yes/no confirmation, carrying the action to run on confirm.
     Confirm(ConfirmAction),
+}
+
+/// What a text-input overlay is collecting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputPurpose {
+    /// Pin the GitHub `owner/repo` changelog source for an image reference.
+    ChangelogSource(String),
 }
 
 /// An action invokable from the command palette.
@@ -153,6 +164,14 @@ pub enum PaletteAction {
     GotoContainers,
     GotoSpace,
     ApplySelected,
+    ApplyAll,
+    LogsSelected,
+    RestartSelected,
+    StartStopSelected,
+    DeferSelected,
+    ChangelogSelected,
+    NextHost,
+    NotifyTest,
     ClearDeferrals,
     Quit,
 }
@@ -169,7 +188,21 @@ impl PaletteAction {
             ("Go to: Images", PaletteAction::GotoImages),
             ("Go to: Containers", PaletteAction::GotoContainers),
             ("Go to: Space", PaletteAction::GotoSpace),
-            ("Apply update to selected container", PaletteAction::ApplySelected),
+            (
+                "Apply update to selected container",
+                PaletteAction::ApplySelected,
+            ),
+            ("Apply all available updates", PaletteAction::ApplyAll),
+            ("Logs of selected container", PaletteAction::LogsSelected),
+            ("Restart selected container", PaletteAction::RestartSelected),
+            (
+                "Start/stop selected container",
+                PaletteAction::StartStopSelected,
+            ),
+            ("Changelog of selection", PaletteAction::ChangelogSelected),
+            ("Defer selected 30 days", PaletteAction::DeferSelected),
+            ("Switch to next host", PaletteAction::NextHost),
+            ("Send test notification", PaletteAction::NotifyTest),
             ("Clear all deferrals", PaletteAction::ClearDeferrals),
             ("Quit", PaletteAction::Quit),
         ]
@@ -180,12 +213,14 @@ impl PaletteAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     RemoveContainer(String, String),
+    RemoveImage(String, String),
     PruneImages(bool),
     PruneContainers,
     PruneVolumes,
     PruneBuildCache,
     PruneAll,
     ApplyUpdate(String, String),
+    ApplyAll(usize),
 }
 
 impl ConfirmAction {
@@ -194,6 +229,7 @@ impl ConfirmAction {
         matches!(
             self,
             ConfirmAction::RemoveContainer(..)
+                | ConfirmAction::RemoveImage(..)
                 | ConfirmAction::PruneVolumes
                 | ConfirmAction::PruneAll
         )
@@ -208,6 +244,11 @@ pub enum UiAction {
     CheckAll,
     Details,
     Apply,
+    ApplyAll,
+    Pull,
+    Info,
+    Filter,
+    NextHost,
     StartStop,
     Restart,
     Logs,
@@ -409,6 +450,30 @@ pub enum PruneEvent {
     Finished,
 }
 
+/// A subsequence fuzzy score: `Some(score)` if every query char appears in order,
+/// with a bonus for consecutive matches. Higher is better. Empty query matches all.
+fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let mut qi = 0;
+    let mut score = 0;
+    let mut prev: Option<usize> = None;
+    for (i, &c) in t.iter().enumerate() {
+        if qi < q.len() && c == q[qi] {
+            if prev == Some(i.wrapping_sub(1)) {
+                score += 5;
+            }
+            score += 1;
+            prev = Some(i);
+            qi += 1;
+        }
+    }
+    (qi == q.len()).then_some(score)
+}
+
 /// Compare two optional strings, ordering `None` last.
 fn opt_cmp(a: &Option<String>, b: &Option<String>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
@@ -446,6 +511,10 @@ enum AppEvent {
     Changelog(String, Vec<registry::Release>),
     /// A stats sample for a container.
     Stats(String, ContainerStats),
+    /// A newly connected client after a host switch (index, client).
+    HostConnected(usize, DockerClient),
+    /// Inspect details for a container (title, label/value pairs).
+    ContainerDetails(String, Vec<(String, String)>),
     /// A structured container-update progress event.
     Apply(ApplyProgress),
     /// A structured prune progress event.
@@ -501,6 +570,25 @@ pub struct App {
     palette_query: String,
     palette_index: usize,
 
+    /// Incremental list filter and whether the input is currently focused.
+    filter: String,
+    filter_active: bool,
+
+    /// Configured hosts as `(name, endpoint)`; `None` endpoint means the local socket.
+    hosts: Vec<(String, Option<String>)>,
+    host_index: usize,
+
+    /// Pending batch-apply queue of `(container_id, image)`.
+    apply_queue: Vec<(String, String)>,
+
+    /// Text-input overlay buffer, prompt, and purpose.
+    input_buffer: String,
+    input_prompt: String,
+    input_purpose: Option<InputPurpose>,
+
+    /// Whether a full update check should run after the first data load.
+    pending_startup_check: bool,
+
     /// State of an in-progress or finished container update.
     apply: Option<ApplyState>,
 
@@ -516,6 +604,10 @@ pub struct App {
     /// Row scroll offset of the active list, written during render.
     list_offset: Cell<usize>,
 
+    /// Whether runtime state has unsaved changes, and when it was last flushed.
+    state_dirty: bool,
+    last_state_save: Instant,
+
     tx: UnboundedSender<AppEvent>,
 }
 
@@ -530,6 +622,12 @@ pub async fn run(config: Config) -> Result<()> {
     let state = State::load();
     // Restore previously fetched update results so they show immediately.
     let updates = state.update_cache.clone();
+    // Host list: the local socket first, then any configured remotes.
+    let mut hosts: Vec<(String, Option<String>)> = vec![("local".to_string(), None)];
+    for h in &config.hosts {
+        hosts.push((h.name.clone(), Some(h.endpoint.clone())));
+    }
+    let pending_startup_check = config.check_on_start;
     let mut app = App {
         client,
         state,
@@ -553,11 +651,22 @@ pub async fn run(config: Config) -> Result<()> {
         should_quit: false,
         palette_query: String::new(),
         palette_index: 0,
+        filter: String::new(),
+        filter_active: false,
+        hosts,
+        host_index: 0,
+        apply_queue: Vec::new(),
+        input_buffer: String::new(),
+        input_prompt: String::new(),
+        input_purpose: None,
+        pending_startup_check,
         apply: None,
         prune: None,
         regions: Vec::new(),
         mouse_enabled: true,
         list_offset: Cell::new(0),
+        state_dirty: false,
+        last_state_save: Instant::now(),
         config,
         tx: tx.clone(),
     };
@@ -593,13 +702,13 @@ pub async fn run(config: Config) -> Result<()> {
     if app.config.schedule.enabled {
         let client = app.client.clone();
         let interval = Duration::from_secs(app.config.schedule.interval_minutes.max(1) * 60);
-        let notify_url = app.config.notify.url.clone();
+        let notify = app.config.notify.clone();
         let scheduler_tx = tx.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await; // consume the immediate first tick (no startup spam)
-            // Latest version already notified per image, so the same update isn't
-            // re-announced on every interval.
+                                 // Latest version already notified per image, so the same update isn't
+                                 // re-announced on every interval.
             let mut notified: HashMap<String, String> = HashMap::new();
             loop {
                 ticker.tick().await;
@@ -615,8 +724,8 @@ pub async fn run(config: Config) -> Result<()> {
                     if info.status != UpdateStatus::UpdateAvailable {
                         continue;
                     }
-                    let _ = scheduler_tx
-                        .send(AppEvent::UpdateResult(c.image.clone(), info.clone()));
+                    let _ =
+                        scheduler_tx.send(AppEvent::UpdateResult(c.image.clone(), info.clone()));
                     let signature = info.latest_label().unwrap_or_default();
                     if notified.get(&c.image) != Some(&signature) {
                         notified.insert(c.image.clone(), signature);
@@ -624,9 +733,15 @@ pub async fn run(config: Config) -> Result<()> {
                     }
                 }
                 if !fresh.is_empty() {
-                    if let Some(url) = &notify_url {
+                    if let Some(url) = &notify.url {
                         let body = fresh.join("\n");
-                        let _ = crate::notify::notify(url, "Docker updates available", &body).await;
+                        let _ = crate::notify::notify(
+                            url,
+                            notify.kind,
+                            "Docker updates available",
+                            &body,
+                        )
+                        .await;
                     }
                     let _ = scheduler_tx.send(AppEvent::Message(format!(
                         "scheduler: {} new update(s) available",
@@ -673,12 +788,6 @@ impl App {
     }
     pub fn overlay(&self) -> &Overlay {
         &self.overlay
-    }
-    pub fn images(&self) -> &[ImageInfo] {
-        &self.images
-    }
-    pub fn containers(&self) -> &[ContainerInfo] {
-        &self.containers
     }
     pub fn usage(&self) -> Option<&DiskUsage> {
         self.usage.as_ref()
@@ -746,22 +855,64 @@ impl App {
         !self.mouse_enabled
     }
 
+    /// The active filter query.
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+    /// Whether the filter input is currently focused.
+    pub fn filter_active(&self) -> bool {
+        self.filter_active
+    }
+    /// The current host's display name.
+    pub fn current_host_name(&self) -> &str {
+        self.hosts
+            .get(self.host_index)
+            .map(|(n, _)| n.as_str())
+            .unwrap_or("local")
+    }
+    /// Whether more than one host is configured.
+    pub fn multi_host(&self) -> bool {
+        self.hosts.len() > 1
+    }
+    /// The text-input overlay's prompt and buffer.
+    pub fn input_prompt(&self) -> &str {
+        &self.input_prompt
+    }
+    pub fn input_buffer(&self) -> &str {
+        &self.input_buffer
+    }
+    /// Total (unfiltered) counts for list titles.
+    pub fn total_images(&self) -> usize {
+        self.images.len()
+    }
+    pub fn total_containers(&self) -> usize {
+        self.containers.len()
+    }
+    /// Whether the selected image has a pinned (non-guessed) changelog source.
+    pub fn changelog_is_pinned(&self, image: &str) -> bool {
+        self.state.changelog_sources.contains_key(image)
+    }
+
     /// Days left on an active deferral for `image`, if any.
     pub fn deferred_days_left(&self, image: &str) -> Option<i64> {
         self.state.deferred.get(image).and_then(|until| {
-            let secs = until.signed_duration_since(chrono::Utc::now()).num_seconds();
+            let secs = until
+                .signed_duration_since(chrono::Utc::now())
+                .num_seconds();
             (secs > 0).then(|| secs / 86_400 + 1)
         })
     }
 
-    /// Palette actions whose label contains the (case-insensitive) query.
+    /// Palette actions whose label fuzzy-matches the query, best first.
     pub fn palette_matches(&self) -> Vec<(&'static str, PaletteAction)> {
-        let q = self.palette_query.to_lowercase();
-        PaletteAction::catalog()
+        let mut scored: Vec<(i32, (&'static str, PaletteAction))> = PaletteAction::catalog()
             .iter()
-            .filter(|(label, _)| q.is_empty() || label.to_lowercase().contains(&q))
-            .copied()
-            .collect()
+            .filter_map(|(label, action)| {
+                fuzzy_score(&self.palette_query, label).map(|s| (s, (*label, *action)))
+            })
+            .collect();
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        scored.into_iter().map(|(_, entry)| entry).collect()
     }
 
     fn run_palette_action(&mut self, action: PaletteAction) {
@@ -772,14 +923,20 @@ impl App {
             }
             PaletteAction::CheckAll => self.check_all_updates(),
             PaletteAction::OpenPrune => self.overlay = Overlay::Prune,
-            PaletteAction::PruneAll => {
-                self.overlay = Overlay::Confirm(ConfirmAction::PruneAll)
-            }
+            PaletteAction::PruneAll => self.overlay = Overlay::Confirm(ConfirmAction::PruneAll),
             PaletteAction::CycleTheme => self.cycle_theme(),
             PaletteAction::GotoImages => self.set_tab(Tab::Images),
             PaletteAction::GotoContainers => self.set_tab(Tab::Containers),
             PaletteAction::GotoSpace => self.set_tab(Tab::Space),
             PaletteAction::ApplySelected => self.apply_selected_update(),
+            PaletteAction::ApplyAll => self.apply_all_updates(),
+            PaletteAction::LogsSelected => self.open_logs(),
+            PaletteAction::RestartSelected => self.restart_selected(),
+            PaletteAction::StartStopSelected => self.toggle_start_stop(),
+            PaletteAction::DeferSelected => self.defer_selected(),
+            PaletteAction::ChangelogSelected => self.open_changelog(),
+            PaletteAction::NextHost => self.next_host(),
+            PaletteAction::NotifyTest => self.send_test_notification(),
             PaletteAction::ClearDeferrals => {
                 let n = self.state.deferred.len();
                 self.state.deferred.clear();
@@ -793,20 +950,57 @@ impl App {
     /// Number of rows in the currently active list.
     fn row_count(&self) -> usize {
         match self.tab {
-            Tab::Images => self.images.len(),
-            Tab::Containers => self.containers.len(),
+            Tab::Images => self.visible_images().len(),
+            Tab::Containers => self.visible_containers().len(),
             Tab::Space => 0,
         }
+    }
+
+    /// Images matching the active filter, in display order.
+    pub fn visible_images(&self) -> Vec<&ImageInfo> {
+        let q = self.filter.to_lowercase();
+        self.images
+            .iter()
+            .filter(|i| {
+                q.is_empty()
+                    || i.short_name().to_lowercase().contains(&q)
+                    || i.display_name().to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// Containers matching the active filter, in display order.
+    pub fn visible_containers(&self) -> Vec<&ContainerInfo> {
+        let q = self.filter.to_lowercase();
+        self.containers
+            .iter()
+            .filter(|c| {
+                q.is_empty()
+                    || c.name.to_lowercase().contains(&q)
+                    || c.image.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    fn selected_image(&self) -> Option<ImageInfo> {
+        self.visible_images()
+            .into_iter()
+            .nth(self.selected)
+            .cloned()
+    }
+
+    fn selected_container(&self) -> Option<ContainerInfo> {
+        self.visible_containers()
+            .into_iter()
+            .nth(self.selected)
+            .cloned()
     }
 
     /// The image reference for the current selection, if applicable.
     fn selected_image_ref(&self) -> Option<String> {
         match self.tab {
-            Tab::Images => self
-                .images
-                .get(self.selected)
-                .and_then(|i| i.primary_reference()),
-            Tab::Containers => self.containers.get(self.selected).map(|c| c.image.clone()),
+            Tab::Images => self.selected_image().and_then(|i| i.primary_reference()),
+            Tab::Containers => self.selected_container().map(|c| c.image.clone()),
             Tab::Space => None,
         }
     }
@@ -818,11 +1012,11 @@ impl App {
     fn selected_check_target(&self) -> Option<(String, String)> {
         match self.tab {
             Tab::Images => {
-                let img = self.images.get(self.selected)?;
+                let img = self.selected_image()?;
                 Some((img.id.clone(), img.primary_reference()?))
             }
             Tab::Containers => {
-                let c = self.containers.get(self.selected)?;
+                let c = self.selected_container()?;
                 Some((c.image_id.clone(), c.image.clone()))
             }
             Tab::Space => None,
@@ -840,6 +1034,12 @@ impl App {
                 if self.tab == Tab::Containers && self.overlay == Overlay::None {
                     self.spawn_stats_refresh();
                 }
+                // Flush debounced runtime-state writes.
+                if self.state_dirty && self.last_state_save.elapsed() >= Duration::from_secs(2) {
+                    let _ = self.state.save();
+                    self.state_dirty = false;
+                    self.last_state_save = Instant::now();
+                }
             }
             AppEvent::UpdateResult(image, info) => {
                 if info.status == UpdateStatus::UpdateAvailable {
@@ -850,10 +1050,10 @@ impl App {
                     self.status_message = format!("update available: {image}{detail}");
                 }
                 // Persist conclusive results (not transient errors) so they
-                // survive restarts.
+                // survive restarts. Debounced via the tick loop to avoid churn.
                 if !matches!(info.status, UpdateStatus::Error(_)) {
                     self.state.update_cache.insert(image.clone(), info.clone());
-                    let _ = self.state.save();
+                    self.state_dirty = true;
                 }
                 self.updates.insert(image, info);
             }
@@ -864,11 +1064,20 @@ impl App {
                 self.invalidate_stale_updates();
                 self.apply_sort();
                 self.clamp_selection();
+                let checked = self
+                    .state
+                    .last_check
+                    .map(|t| format!(" · checked {}", crate::util::format_relative(t)))
+                    .unwrap_or_default();
                 self.status_message = format!(
-                    "{} images · {} containers",
+                    "{} images · {} containers{checked}",
                     self.images.len(),
                     self.containers.len()
                 );
+                if self.pending_startup_check {
+                    self.pending_startup_check = false;
+                    self.start_full_check();
+                }
             }
             AppEvent::Logs(lines) => {
                 self.overlay_view = lines.into_iter().map(Line::from).collect();
@@ -886,6 +1095,23 @@ impl App {
             AppEvent::Stats(id, stats) => {
                 self.stats.insert(id, stats);
             }
+            AppEvent::HostConnected(index, client) => {
+                self.client = client;
+                self.host_index = index;
+                self.stats.clear();
+                self.filter.clear();
+                self.filter_active = false;
+                self.selected = 0;
+                self.status_message = format!("host: {}", self.hosts[index].0);
+                self.spawn_reload();
+            }
+            AppEvent::ContainerDetails(title, pairs) => {
+                self.overlay_title = title;
+                self.overlay_view = self.detail_lines(&pairs);
+                self.overlay_scroll.set(0);
+                self.overlay = Overlay::ContainerInfo;
+                self.status_message = self.overlay_title.clone();
+            }
             AppEvent::Apply(progress) => {
                 let mut finished = false;
                 if let Some(a) = self.apply.as_mut() {
@@ -893,8 +1119,11 @@ impl App {
                     finished = a.finished;
                 }
                 if finished {
-                    // Refresh the container/image lists after the update settles.
+                    // Refresh, then continue any queued batch updates.
                     self.spawn_reload();
+                    if !self.apply_queue.is_empty() {
+                        self.start_next_apply();
+                    }
                 }
             }
             AppEvent::Prune(event) => {
@@ -944,19 +1173,39 @@ impl App {
             return Ok(());
         }
 
-        // Select mode toggle. Only from the base view, where 'y' isn't text input
-        // or a menu key.
-        if key.code == KeyCode::Char('y')
-            && key.modifiers.is_empty()
-            && self.overlay == Overlay::None
-        {
-            self.toggle_mouse_capture();
+        // An open overlay owns the keyboard — even if a list filter is still active
+        // underneath it (e.g. an async event opened logs while typing a filter).
+        if self.overlay != Overlay::None {
+            self.handle_overlay_key(key).await?;
             return Ok(());
         }
 
-        // Overlay-specific keys first.
-        if self.overlay != Overlay::None {
-            self.handle_overlay_key(key).await?;
+        // Filter input mode captures typing until Enter/Esc.
+        if self.filter_active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter.clear();
+                    self.filter_active = false;
+                    self.selected = 0;
+                }
+                KeyCode::Enter => self.filter_active = false,
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                    self.selected = 0;
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.filter.push(c);
+                    self.selected = 0;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        // Select mode toggle. Only from the base view, where 'y' isn't text input
+        // or a menu key. (Overlay case already returned above.)
+        if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+            self.toggle_mouse_capture();
             return Ok(());
         }
 
@@ -986,7 +1235,17 @@ impl App {
             (KeyCode::Char('u'), _) => self.check_selected_update(),
             (KeyCode::Char('U'), _) => self.check_all_updates(),
             (KeyCode::Enter, _) => self.open_details(),
-            (KeyCode::Char('a'), _) => self.apply_selected_update(),
+            (KeyCode::Char('a'), _) => match self.tab {
+                Tab::Images => self.pull_selected_image(),
+                _ => self.apply_selected_update(),
+            },
+            (KeyCode::Char('A'), _) => self.apply_all_updates(),
+            (KeyCode::Char('i'), _) => self.open_container_info(),
+            (KeyCode::Char('h'), _) => self.next_host(),
+            (KeyCode::Char('/'), _) if self.tab != Tab::Space => {
+                self.filter_active = true;
+                self.selected = 0;
+            }
             (KeyCode::Char('L'), _) => self.open_logs(),
             (KeyCode::Char('w'), _) => self.open_changelog(),
             (KeyCode::Char('s'), _) => self.toggle_start_stop(),
@@ -1033,10 +1292,7 @@ impl App {
                         self.overlay = Overlay::None;
                         self.run_confirmed(action);
                     }
-                    KeyCode::Char('n')
-                    | KeyCode::Esc
-                    | KeyCode::Char('q')
-                    | KeyCode::Enter => {
+                    KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                         self.overlay = Overlay::None;
                     }
                     _ => {}
@@ -1052,9 +1308,7 @@ impl App {
                 KeyCode::Char('c') => {
                     self.overlay = Overlay::Confirm(ConfirmAction::PruneContainers)
                 }
-                KeyCode::Char('v') => {
-                    self.overlay = Overlay::Confirm(ConfirmAction::PruneVolumes)
-                }
+                KeyCode::Char('v') => self.overlay = Overlay::Confirm(ConfirmAction::PruneVolumes),
                 KeyCode::Char('b') => {
                     self.overlay = Overlay::Confirm(ConfirmAction::PruneBuildCache)
                 }
@@ -1062,27 +1316,29 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('q') => self.overlay = Overlay::None,
                 _ => {}
             },
-            Overlay::Logs | Overlay::Changelog | Overlay::Help => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    self.overlay = Overlay::None;
-                    self.overlay_view.clear();
+            Overlay::Logs | Overlay::Changelog | Overlay::Help | Overlay::ContainerInfo => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.overlay = Overlay::None;
+                        self.overlay_view.clear();
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(1));
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(1));
+                    }
+                    KeyCode::PageDown => {
+                        self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(10));
+                    }
+                    KeyCode::PageUp => {
+                        self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(10));
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => self.set_overlay_scroll(0),
+                    KeyCode::End | KeyCode::Char('G') => self.set_overlay_scroll(usize::MAX),
+                    _ => {}
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(1));
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(1));
-                }
-                KeyCode::PageDown => {
-                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(10));
-                }
-                KeyCode::PageUp => {
-                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(10));
-                }
-                KeyCode::Home | KeyCode::Char('g') => self.set_overlay_scroll(0),
-                KeyCode::End | KeyCode::Char('G') => self.set_overlay_scroll(usize::MAX),
-                _ => {}
-            },
+            }
             Overlay::UpdateDetails => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                     self.overlay = Overlay::None;
@@ -1094,6 +1350,21 @@ impl App {
                 KeyCode::Char('u') => {
                     self.overlay = Overlay::None;
                     self.check_selected_update();
+                }
+                KeyCode::Char('e') => self.edit_changelog_source(),
+                _ => {}
+            },
+            Overlay::Input => match key.code {
+                KeyCode::Esc => {
+                    self.input_purpose = None;
+                    self.overlay = Overlay::None;
+                }
+                KeyCode::Enter => self.commit_input(),
+                KeyCode::Backspace => {
+                    self.input_buffer.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.input_buffer.push(c);
                 }
                 _ => {}
             },
@@ -1202,7 +1473,10 @@ impl App {
     }
 
     fn overlay_is_scrollable(&self) -> bool {
-        matches!(self.overlay, Overlay::Logs | Overlay::Changelog | Overlay::Help)
+        matches!(
+            self.overlay,
+            Overlay::Logs | Overlay::Changelog | Overlay::Help | Overlay::ContainerInfo
+        )
     }
 
     /// Clicking a row selects it; clicking the already-selected row opens details.
@@ -1228,6 +1502,16 @@ impl App {
             UiAction::CheckAll => self.check_all_updates(),
             UiAction::Details => self.open_details(),
             UiAction::Apply => self.apply_selected_update(),
+            UiAction::ApplyAll => self.apply_all_updates(),
+            UiAction::Pull => self.pull_selected_image(),
+            UiAction::Info => self.open_container_info(),
+            UiAction::Filter => {
+                if self.tab != Tab::Space {
+                    self.filter_active = true;
+                    self.selected = 0;
+                }
+            }
+            UiAction::NextHost => self.next_host(),
             UiAction::StartStop => self.toggle_start_stop(),
             UiAction::Restart => self.restart_selected(),
             UiAction::Logs => self.open_logs(),
@@ -1254,9 +1538,7 @@ impl App {
             UiAction::PruneContainers => {
                 self.overlay = Overlay::Confirm(ConfirmAction::PruneContainers)
             }
-            UiAction::PruneVolumes => {
-                self.overlay = Overlay::Confirm(ConfirmAction::PruneVolumes)
-            }
+            UiAction::PruneVolumes => self.overlay = Overlay::Confirm(ConfirmAction::PruneVolumes),
             UiAction::PruneBuildCache => {
                 self.overlay = Overlay::Confirm(ConfirmAction::PruneBuildCache)
             }
@@ -1381,7 +1663,10 @@ impl App {
         let mut images = std::mem::take(&mut self.images);
         images.sort_by(|a, b| {
             let ord = match ikey {
-                SortKey::Name => a.short_name().to_lowercase().cmp(&b.short_name().to_lowercase()),
+                SortKey::Name => a
+                    .short_name()
+                    .to_lowercase()
+                    .cmp(&b.short_name().to_lowercase()),
                 SortKey::Version => opt_cmp(&a.version, &b.version),
                 SortKey::Date => a.created.cmp(&b.created),
                 SortKey::Source => a.source_short().cmp(&b.source_short()),
@@ -1391,9 +1676,16 @@ impl App {
                     let rb = b.primary_reference().and_then(|r| updates.get(&r));
                     update_rank(ra).cmp(&update_rank(rb))
                 }
-                _ => a.short_name().to_lowercase().cmp(&b.short_name().to_lowercase()),
+                _ => a
+                    .short_name()
+                    .to_lowercase()
+                    .cmp(&b.short_name().to_lowercase()),
             };
-            if idesc { ord.reverse() } else { ord }
+            if idesc {
+                ord.reverse()
+            } else {
+                ord
+            }
         });
         self.images = images;
 
@@ -1402,7 +1694,10 @@ impl App {
         let mut containers = std::mem::take(&mut self.containers);
         containers.sort_by(|a, b| {
             let ord = match ckey {
-                SortKey::Name => a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase()),
+                SortKey::Name => a
+                    .display_name()
+                    .to_lowercase()
+                    .cmp(&b.display_name().to_lowercase()),
                 SortKey::Image => a.image.to_lowercase().cmp(&b.image.to_lowercase()),
                 SortKey::State => a.state.cmp(&b.state),
                 SortKey::Cpu => {
@@ -1420,9 +1715,16 @@ impl App {
                     let rb = updates.get(&b.image);
                     update_rank(ra).cmp(&update_rank(rb))
                 }
-                _ => a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase()),
+                _ => a
+                    .display_name()
+                    .to_lowercase()
+                    .cmp(&b.display_name().to_lowercase()),
             };
-            if cdesc { ord.reverse() } else { ord }
+            if cdesc {
+                ord.reverse()
+            } else {
+                ord
+            }
         });
         self.containers = containers;
 
@@ -1431,22 +1733,20 @@ impl App {
 
         // Restore the selection onto the same item after reordering.
         if let Some(id) = keep {
-            let idx = match self.tab {
-                Tab::Images => self.images.iter().position(|i| i.id == id),
-                Tab::Containers => self.containers.iter().position(|c| c.id == id),
+            let pos = match self.tab {
+                Tab::Images => self.visible_images().iter().position(|i| i.id == id),
+                Tab::Containers => self.visible_containers().iter().position(|c| c.id == id),
                 Tab::Space => None,
             };
-            if let Some(i) = idx {
-                self.selected = i;
-            }
+            self.selected = pos.unwrap_or(0);
         }
     }
 
     /// Identity of the currently selected item (for preserving selection across sorts).
     fn selected_id(&self) -> Option<String> {
         match self.tab {
-            Tab::Images => self.images.get(self.selected).map(|i| i.id.clone()),
-            Tab::Containers => self.containers.get(self.selected).map(|c| c.id.clone()),
+            Tab::Images => self.selected_image().map(|i| i.id.clone()),
+            Tab::Containers => self.selected_container().map(|c| c.id.clone()),
             Tab::Space => None,
         }
     }
@@ -1483,26 +1783,34 @@ impl App {
     }
 
     fn spawn_stats_refresh(&self) {
-        // Sample stats for every running container so all rows have live figures.
-        for c in &self.containers {
-            if !c.is_running() {
-                continue;
-            }
-            let client = self.client.clone();
-            let tx = self.tx.clone();
-            let id = c.id.clone();
-            tokio::spawn(async move {
-                if let Ok(stats) = client.stats_once(&id).await {
-                    let _ = tx.send(AppEvent::Stats(id.clone(), stats));
-                }
-            });
+        // Sample stats for every running container in a single task (one tick =
+        // one spawn, not one-per-container) so large hosts don't flood the runtime.
+        let ids: Vec<String> = self
+            .containers
+            .iter()
+            .filter(|c| c.is_running())
+            .map(|c| c.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
         }
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            for id in ids {
+                if let Ok(stats) = client.stats_once(&id).await {
+                    let _ = tx.send(AppEvent::Stats(id, stats));
+                }
+            }
+        });
     }
 
     fn check_selected_update(&mut self) {
         if let Some((local, registry)) = self.selected_check_target() {
-            self.updates
-                .insert(registry.clone(), UpdateInfo::from_status(UpdateStatus::Checking));
+            self.updates.insert(
+                registry.clone(),
+                UpdateInfo::from_status(UpdateStatus::Checking),
+            );
             self.spawn_update_check(local, registry);
         }
     }
@@ -1526,8 +1834,10 @@ impl App {
             if self.state.is_deferred(&registry) {
                 continue;
             }
-            self.updates
-                .insert(registry.clone(), UpdateInfo::from_status(UpdateStatus::Checking));
+            self.updates.insert(
+                registry.clone(),
+                UpdateInfo::from_status(UpdateStatus::Checking),
+            );
             self.spawn_update_check(local, registry);
         }
     }
@@ -1543,15 +1853,226 @@ impl App {
 
     fn apply_selected_update(&mut self) {
         if self.tab != Tab::Containers {
-            self.status_message =
-                "switch to the Containers tab to apply an update".to_string();
+            self.status_message = "switch to the Containers tab to apply an update".to_string();
             return;
         }
-        let Some(c) = self.containers.get(self.selected) else {
+        let Some(c) = self.selected_container() else {
             return;
         };
-        self.overlay =
-            Overlay::Confirm(ConfirmAction::ApplyUpdate(c.id.clone(), c.image.clone()));
+        self.overlay = Overlay::Confirm(ConfirmAction::ApplyUpdate(c.id.clone(), c.image.clone()));
+    }
+
+    /// Queue every container with an available update for a sequential batch apply.
+    fn apply_all_updates(&mut self) {
+        if self.tab != Tab::Containers {
+            self.status_message = "switch to the Containers tab to apply updates".to_string();
+            return;
+        }
+        let queue: Vec<(String, String)> = self
+            .containers
+            .iter()
+            .filter(|c| {
+                matches!(
+                    self.updates.get(&c.image).map(|u| &u.status),
+                    Some(UpdateStatus::UpdateAvailable)
+                )
+            })
+            .map(|c| (c.id.clone(), c.image.clone()))
+            .collect();
+        if queue.is_empty() {
+            self.status_message = "no containers have an available update".to_string();
+            return;
+        }
+        let n = queue.len();
+        self.apply_queue = queue;
+        self.overlay = Overlay::Confirm(ConfirmAction::ApplyAll(n));
+    }
+
+    /// Start the next queued container update, if any.
+    fn start_next_apply(&mut self) {
+        if self.apply_queue.is_empty() {
+            return;
+        }
+        let (id, image) = self.apply_queue.remove(0);
+        let remaining = self.apply_queue.len();
+        let title = if remaining > 0 {
+            format!("Updating {image} ({remaining} more queued)")
+        } else {
+            format!("Updating {image}")
+        };
+        self.apply = Some(ApplyState::new(title));
+        self.overlay = Overlay::ApplyProgress;
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = client
+                .apply_update(&id, &image, move |p| {
+                    let _ = tx.send(AppEvent::Apply(p));
+                })
+                .await;
+        });
+    }
+
+    /// Pull the latest image for the selected images-tab row.
+    fn pull_selected_image(&mut self) {
+        let Some(img) = self.selected_image() else {
+            return;
+        };
+        let Some(reference) = img.primary_reference() else {
+            self.status_message = "image has no pullable reference".to_string();
+            return;
+        };
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.status_message = format!("pulling {reference}…");
+        tokio::spawn(async move {
+            let msg = match client.pull_image(&reference, |_| {}).await {
+                Ok(_) => format!("pulled {reference}"),
+                Err(e) => format!("pull error: {e}"),
+            };
+            let _ = tx.send(AppEvent::Message(msg));
+            reload_into(&client, &tx).await;
+        });
+    }
+
+    /// Open the container details (inspect) overlay for the selection.
+    fn open_container_info(&mut self) {
+        if self.tab != Tab::Containers {
+            self.status_message = "container info is on the Containers tab".to_string();
+            return;
+        }
+        if let Some(c) = self.selected_container() {
+            let client = self.client.clone();
+            let tx = self.tx.clone();
+            let id = c.id.clone();
+            let title = format!("container: {}", c.name);
+            self.status_message = "inspecting…".to_string();
+            tokio::spawn(async move {
+                match client.container_details(&id).await {
+                    Ok(pairs) => {
+                        let _ = tx.send(AppEvent::ContainerDetails(title, pairs));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::Message(format!("inspect error: {e}")));
+                    }
+                }
+            });
+        }
+    }
+
+    /// Cycle to the next configured host and reconnect.
+    fn next_host(&mut self) {
+        if self.hosts.len() < 2 {
+            self.status_message = "no other hosts configured".to_string();
+            return;
+        }
+        let index = (self.host_index + 1) % self.hosts.len();
+        let (name, endpoint) = self.hosts[index].clone();
+        self.status_message = format!("connecting to {name}…");
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match endpoint {
+                Some(ep) => DockerClient::connect(&ep).await,
+                None => DockerClient::connect_local().await,
+            };
+            match result {
+                Ok(client) => {
+                    let _ = tx.send(AppEvent::HostConnected(index, client));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Message(format!("host connect failed: {e}")));
+                }
+            }
+        });
+    }
+
+    /// Send a test notification to the configured URL.
+    fn send_test_notification(&mut self) {
+        let Some(url) = self.config.notify.url.clone() else {
+            self.status_message = "no notify URL configured".to_string();
+            return;
+        };
+        let kind = self.config.notify.kind;
+        let tx = self.tx.clone();
+        self.status_message = "sending test notification…".to_string();
+        tokio::spawn(async move {
+            let msg = match crate::notify::notify(
+                &url,
+                kind,
+                "DockerSmith test",
+                "Notifications are configured correctly.",
+            )
+            .await
+            {
+                Ok(_) => "test notification sent".to_string(),
+                Err(e) => format!("notify error: {e}"),
+            };
+            let _ = tx.send(AppEvent::Message(msg));
+        });
+    }
+
+    /// Open an input box to pin the changelog source for the selected image.
+    fn edit_changelog_source(&mut self) {
+        let Some(image) = self.selected_image_ref() else {
+            return;
+        };
+        let current = self
+            .state
+            .changelog_sources
+            .get(&image)
+            .cloned()
+            .or_else(|| registry::resolve_source(&image, None))
+            .unwrap_or_default();
+        self.input_buffer = current;
+        self.input_prompt = format!("Changelog owner/repo for {image}");
+        self.input_purpose = Some(InputPurpose::ChangelogSource(image));
+        self.overlay = Overlay::Input;
+    }
+
+    /// Apply the current text-input overlay's value.
+    fn commit_input(&mut self) {
+        let value = self.input_buffer.trim().to_string();
+        match self.input_purpose.take() {
+            Some(InputPurpose::ChangelogSource(image)) => {
+                if value.is_empty() {
+                    self.state.changelog_sources.remove(&image);
+                    self.status_message = format!("cleared changelog source for {image}");
+                } else {
+                    self.state
+                        .changelog_sources
+                        .insert(image.clone(), value.clone());
+                    self.status_message = format!("changelog source for {image} = {value}");
+                }
+                let _ = self.state.save();
+            }
+            None => {}
+        }
+        self.overlay = Overlay::None;
+    }
+
+    /// Run a full update check across all containers (used on startup and on demand).
+    fn start_full_check(&mut self) {
+        let targets: Vec<(String, String)> = self
+            .containers
+            .iter()
+            .map(|c| (c.image_id.clone(), c.image.clone()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        self.state.last_check = Some(chrono::Utc::now());
+        let _ = self.state.save();
+        self.status_message = format!("checking {} container(s)…", targets.len());
+        for (local, registry) in targets {
+            if self.state.is_deferred(&registry) {
+                continue;
+            }
+            self.updates.insert(
+                registry.clone(),
+                UpdateInfo::from_status(UpdateStatus::Checking),
+            );
+            self.spawn_update_check(local, registry);
+        }
     }
 
     fn open_logs(&mut self) {
@@ -1559,14 +2080,17 @@ impl App {
             self.status_message = "logs are available on the Containers tab".to_string();
             return;
         }
-        if let Some(c) = self.containers.get(self.selected) {
+        if let Some(c) = self.selected_container() {
             self.overlay_title = format!("logs: {}", c.name);
             let client = self.client.clone();
             let tx = self.tx.clone();
             let id = c.id.clone();
             self.status_message = "loading logs…".to_string();
             tokio::spawn(async move {
-                let lines = client.logs(&id, 200).await.unwrap_or_else(|e| vec![format!("error: {e}")]);
+                let lines = client
+                    .logs(&id, 200)
+                    .await
+                    .unwrap_or_else(|e| vec![format!("error: {e}")]);
                 let _ = tx.send(AppEvent::Logs(lines));
             });
         }
@@ -1601,7 +2125,7 @@ impl App {
         if self.tab != Tab::Containers {
             return;
         }
-        if let Some(c) = self.containers.get(self.selected) {
+        if let Some(c) = self.selected_container() {
             let client = self.client.clone();
             let tx = self.tx.clone();
             let id = c.id.clone();
@@ -1629,7 +2153,7 @@ impl App {
         if self.tab != Tab::Containers {
             return;
         }
-        if let Some(c) = self.containers.get(self.selected) {
+        if let Some(c) = self.selected_container() {
             let client = self.client.clone();
             let tx = self.tx.clone();
             let id = c.id.clone();
@@ -1647,12 +2171,24 @@ impl App {
     }
 
     fn confirm_remove_selected(&mut self) {
-        if self.tab != Tab::Containers {
-            return;
-        }
-        if let Some(c) = self.containers.get(self.selected) {
-            self.overlay =
-                Overlay::Confirm(ConfirmAction::RemoveContainer(c.id.clone(), c.name.clone()));
+        match self.tab {
+            Tab::Containers => {
+                if let Some(c) = self.selected_container() {
+                    self.overlay = Overlay::Confirm(ConfirmAction::RemoveContainer(
+                        c.id.clone(),
+                        c.name.clone(),
+                    ));
+                }
+            }
+            Tab::Images => {
+                if let Some(img) = self.selected_image() {
+                    self.overlay = Overlay::Confirm(ConfirmAction::RemoveImage(
+                        img.id.clone(),
+                        img.short_name(),
+                    ));
+                }
+            }
+            Tab::Space => {}
         }
     }
 
@@ -1680,6 +2216,17 @@ impl App {
                 tokio::spawn(async move {
                     let msg = match client.remove_container(&id).await {
                         Ok(_) => format!("removed {name}"),
+                        Err(e) => format!("error: {e}"),
+                    };
+                    let _ = tx.send(AppEvent::Message(msg));
+                    reload_into(&client, &tx).await;
+                });
+            }
+            ConfirmAction::RemoveImage(id, name) => {
+                self.status_message = format!("removing image {name}…");
+                tokio::spawn(async move {
+                    let msg = match client.remove_image(&id).await {
+                        Ok(_) => format!("removed image {name}"),
                         Err(e) => format!("error: {e}"),
                     };
                     let _ = tx.send(AppEvent::Message(msg));
@@ -1721,6 +2268,9 @@ impl App {
                         .await;
                 });
             }
+            ConfirmAction::ApplyAll(_) => {
+                self.start_next_apply();
+            }
         }
     }
 
@@ -1760,10 +2310,12 @@ impl App {
         let stale: Vec<String> = self
             .updates
             .iter()
-            .filter_map(|(reference, info)| match (&info.local_id, id_by_ref.get(reference)) {
-                (Some(cached), Some(current)) if cached != current => Some(reference.clone()),
-                _ => None,
-            })
+            .filter_map(
+                |(reference, info)| match (&info.local_id, id_by_ref.get(reference)) {
+                    (Some(cached), Some(current)) if cached != current => Some(reference.clone()),
+                    _ => None,
+                },
+            )
             .collect();
         for reference in stale {
             self.updates.remove(&reference);
@@ -1793,7 +2345,9 @@ impl App {
                 .collect::<String>();
             lines.push(Line::from(Span::styled(
                 format!("── {title}  ({date})"),
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
             )));
             if let Some(url) = &r.html_url {
                 lines.push(Line::from(Span::styled(
@@ -1805,6 +2359,30 @@ impl App {
                 lines.extend(crate::md::render(body, theme));
             }
             lines.push(Line::from(String::new()));
+        }
+        lines
+    }
+
+    /// Render container inspect pairs into styled lines for the details overlay.
+    fn detail_lines(&self, pairs: &[(String, String)]) -> Vec<Line<'static>> {
+        let theme = &self.theme;
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (label, value) in pairs {
+            let label_span =
+                Span::styled(format!("{label:<10}"), Style::default().fg(theme.secondary));
+            let mut value_lines = value.split('\n');
+            if let Some(first) = value_lines.next() {
+                lines.push(Line::from(vec![
+                    label_span,
+                    Span::styled(first.to_string(), Style::default().fg(theme.fg)),
+                ]));
+            }
+            for extra in value_lines {
+                lines.push(Line::from(vec![
+                    Span::styled(" ".repeat(10), Style::default()),
+                    Span::styled(extra.to_string(), Style::default().fg(theme.fg)),
+                ]));
+            }
         }
         lines
     }
@@ -1862,4 +2440,186 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
     )?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docker::DockerClient;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::Terminal;
+
+    /// Build an `App` wired to an offline client for render tests.
+    fn test_app() -> App {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        App {
+            client: DockerClient::offline(),
+            state: State::default(),
+            theme: Theme::by_name("midnight"),
+            tab: Tab::Images,
+            overlay: Overlay::None,
+            images: Vec::new(),
+            containers: Vec::new(),
+            usage: None,
+            selected: 0,
+            sel_images: 0,
+            sel_containers: 0,
+            sort_images: (SortKey::Name, false),
+            sort_containers: (SortKey::Name, false),
+            updates: HashMap::new(),
+            stats: HashMap::new(),
+            overlay_view: Vec::new(),
+            overlay_scroll: Cell::new(0),
+            overlay_title: String::new(),
+            status_message: "Loading…".to_string(),
+            should_quit: false,
+            palette_query: String::new(),
+            palette_index: 0,
+            filter: String::new(),
+            filter_active: false,
+            hosts: vec![("local".to_string(), None)],
+            host_index: 0,
+            apply_queue: Vec::new(),
+            input_buffer: String::new(),
+            input_prompt: String::new(),
+            input_purpose: None,
+            pending_startup_check: false,
+            apply: None,
+            prune: None,
+            regions: Vec::new(),
+            mouse_enabled: true,
+            list_offset: Cell::new(0),
+            state_dirty: false,
+            last_state_save: Instant::now(),
+            config: Config::default(),
+            tx,
+        }
+    }
+
+    /// Flatten a rendered buffer into rows of cell symbols.
+    fn buffer_rows(buf: &Buffer) -> Vec<String> {
+        let area = buf.area;
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn render(app: &App) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut regions = Vec::new();
+        terminal.draw(|f| ui::draw(f, app, &mut regions)).unwrap();
+        buffer_rows(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn renders_main_view_with_tabs_and_border() {
+        let rows = render(&test_app());
+        let text = rows.join("\n");
+        assert!(text.contains("DockerSmith"));
+        assert!(text.contains("Images"));
+        assert!(text.contains("Containers"));
+        assert!(text.contains("Space"));
+        // Top-left frame corner is intact.
+        assert!(rows[0].starts_with('┌'));
+    }
+
+    #[test]
+    fn renders_help_overlay() {
+        let mut app = test_app();
+        app.overlay = Overlay::Help;
+        let text = render(&app).join("\n");
+        assert!(text.contains("Help"));
+        assert!(text.contains("quit"));
+    }
+
+    #[test]
+    fn renders_confirm_overlay_with_explicit_yes_hint() {
+        let mut app = test_app();
+        app.overlay = Overlay::Confirm(ConfirmAction::RemoveContainer(
+            "id".to_string(),
+            "web".to_string(),
+        ));
+        let text = render(&app).join("\n");
+        assert!(text.contains("press y to confirm"));
+    }
+
+    /// Regression guard for P1.12: opening and closing an overlay must not leave a
+    /// hole in the table's left border (a buffer-diff artifact seen live).
+    #[test]
+    fn overlay_cycle_preserves_table_border() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = test_app();
+        let mut regions = Vec::new();
+        // Draw main view, then an overlay, then back — reusing the same buffer so
+        // the diff path is exercised.
+        for overlay in [Overlay::None, Overlay::Help, Overlay::None] {
+            app.overlay = overlay;
+            regions.clear();
+            terminal.draw(|f| ui::draw(f, &app, &mut regions)).unwrap();
+        }
+        let rows = buffer_rows(terminal.backend().buffer());
+        // Body block spans y=3..=21; its left border column must be unbroken.
+        for row in &rows[3..=21] {
+            let first = row.chars().next().unwrap();
+            assert!(
+                matches!(first, '┌' | '│' | '└'),
+                "left border broken: {first:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzzy_matches_subsequence_and_ranks_consecutive_higher() {
+        assert!(fuzzy_score("chk", "Check all for updates").is_some());
+        assert!(fuzzy_score("xyz", "Refresh data").is_none());
+        // Empty query matches everything.
+        assert_eq!(fuzzy_score("", "anything"), Some(0));
+        // A consecutive run should outscore a scattered match.
+        let consecutive = fuzzy_score("ref", "Refresh").unwrap();
+        let scattered = fuzzy_score("rsh", "Refresh").unwrap();
+        assert!(consecutive > scattered);
+    }
+
+    #[test]
+    fn apply_state_folds_progress_to_terminal() {
+        use crate::docker::{ApplyProgress, ApplyStage, StageState};
+        let mut s = ApplyState::new("t".to_string());
+        s.apply(ApplyProgress::Stage(ApplyStage::Pull, StageState::Start));
+        assert_eq!(
+            s.steps
+                .iter()
+                .find(|(st, _)| *st == ApplyStage::Pull)
+                .unwrap()
+                .1,
+            StepStatus::Running
+        );
+        s.apply(ApplyProgress::Stage(ApplyStage::Pull, StageState::Done));
+        assert_eq!(
+            s.steps
+                .iter()
+                .find(|(st, _)| *st == ApplyStage::Pull)
+                .unwrap()
+                .1,
+            StepStatus::Done
+        );
+        s.apply(ApplyProgress::Stage(ApplyStage::Done, StageState::Done));
+        assert!(s.finished && s.success);
+    }
+
+    #[test]
+    fn apply_state_records_failure() {
+        use crate::docker::{ApplyProgress, ApplyStage, StageState};
+        let mut s = ApplyState::new("t".to_string());
+        s.apply(ApplyProgress::Stage(
+            ApplyStage::Done,
+            StageState::Failed("boom".to_string()),
+        ));
+        assert!(s.finished && !s.success);
+        assert_eq!(s.error.as_deref(), Some("boom"));
+    }
 }

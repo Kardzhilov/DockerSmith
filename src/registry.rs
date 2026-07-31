@@ -28,6 +28,12 @@ pub fn version_from_labels(labels: &serde_json::Map<String, Value>) -> Option<St
     })
 }
 
+/// Pick the first non-empty version label from a plain string map (image labels).
+pub fn version_from_str_map(labels: &std::collections::HashMap<String, String>) -> Option<String> {
+    VERSION_LABELS
+        .iter()
+        .find_map(|key| labels.get(*key).filter(|v| !v.is_empty()).cloned())
+}
 
 /// A single GitHub release entry.
 #[derive(Debug, Clone, Deserialize)]
@@ -54,18 +60,16 @@ pub fn resolve_source(image: &str, pinned: Option<&str>) -> Option<String> {
 }
 
 /// Fetch the most recent releases for a GitHub `owner/repo`.
-pub async fn fetch_releases(
-    repo: &str,
-    token: Option<&str>,
-    limit: usize,
-) -> Result<Vec<Release>> {
+pub async fn fetch_releases(repo: &str, token: Option<&str>, limit: usize) -> Result<Vec<Release>> {
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page={limit}");
     let client = reqwest::Client::builder()
         .user_agent("dockersmith")
         .build()
         .context("building HTTP client")?;
 
-    let mut req = client.get(&url).header("Accept", "application/vnd.github+json");
+    let mut req = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json");
     if let Some(t) = token {
         req = req.header("Authorization", format!("Bearer {t}"));
     }
@@ -120,9 +124,14 @@ pub async fn fetch_remote_meta(image: &str) -> Result<RemoteImageMeta> {
     let base = format!("https://{api_host}/v2/{}", r.repository);
 
     // Fetch the top-level manifest (may be a single manifest or an index/list).
-    let manifest: Value = fetch_json(&client, &format!("{base}/manifests/{}", r.tag), token.as_deref(), Some(MANIFEST_ACCEPT))
-        .await
-        .context("fetching manifest")?;
+    let manifest: Value = fetch_json(
+        &client,
+        &format!("{base}/manifests/{}", r.tag),
+        token.as_deref(),
+        Some(MANIFEST_ACCEPT),
+    )
+    .await
+    .context("fetching manifest")?;
 
     // Resolve a manifest list/index down to the manifest for this host's arch.
     let manifest = if manifest.get("manifests").is_some() {
@@ -253,7 +262,9 @@ fn pick_platform_digest(index: &Value) -> Option<String> {
         .iter()
         .find(|m| {
             let p = m.get("platform");
-            let arch = p.and_then(|p| p.get("architecture")).and_then(|a| a.as_str());
+            let arch = p
+                .and_then(|p| p.get("architecture"))
+                .and_then(|a| a.as_str());
             let os = p.and_then(|p| p.get("os")).and_then(|o| o.as_str());
             arch == Some(host_arch) && os == Some("linux")
         })
@@ -284,4 +295,3 @@ async fn fetch_json(
     let json: Value = resp.json().await.context("parsing registry JSON")?;
     Ok(json)
 }
-

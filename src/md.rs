@@ -50,7 +50,8 @@ impl<'t> Renderer<'t> {
 
     fn flush(&mut self) {
         if !self.current.is_empty() {
-            self.lines.push(Line::from(std::mem::take(&mut self.current)));
+            self.lines
+                .push(Line::from(std::mem::take(&mut self.current)));
         }
     }
 
@@ -213,5 +214,42 @@ impl<'t> Renderer<'t> {
     fn finish(mut self) -> Vec<Line<'static>> {
         self.flush();
         self.lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::Theme;
+
+    fn text(lines: &[Line<'static>]) -> String {
+        lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn renders_headings_lists_and_code() {
+        let theme = Theme::by_name("midnight");
+        let out = render("# Title\n\n- one\n- two\n\n`code` and **bold**", &theme);
+        let rendered = text(&out);
+        assert!(rendered.contains("Title"));
+        assert!(rendered.contains("• one"));
+        assert!(rendered.contains("• two"));
+        assert!(rendered.contains("code"));
+        assert!(rendered.contains("bold"));
+    }
+
+    #[test]
+    fn empty_input_yields_no_lines() {
+        let theme = Theme::by_name("mono");
+        assert!(render("", &theme).is_empty());
     }
 }

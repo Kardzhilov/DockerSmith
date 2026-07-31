@@ -76,10 +76,31 @@ info "${BOLD}Installing DockerSmith ${tag}${NC} ${DIM}(${target})${NC}"
 
 # ── Download ────────────────────────────────────────────────────────────────
 tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT INT TERM
+sum="$(mktemp)"
+trap 'rm -f "$tmp" "$sum"' EXIT INT TERM
 fetch "$url" "$tmp" || err "Download failed. No prebuilt binary at ${url}"
 
 [ -s "$tmp" ] || err "Downloaded file is empty."
+
+# ── Verify checksum ─────────────────────────────────────────────────────────
+# The release publishes <asset>.sha256 next to each binary.
+if fetch "${url}.sha256" "$sum" 2>/dev/null && [ -s "$sum" ]; then
+    expected="$(awk '{print $1}' "$sum")"
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$tmp" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$tmp" | awk '{print $1}')"
+    else
+        actual=""
+        warn "No sha256 tool found; skipping checksum verification."
+    fi
+    if [ -n "$actual" ]; then
+        [ "$expected" = "$actual" ] || err "Checksum mismatch — refusing to install."
+        ok "Checksum verified"
+    fi
+else
+    warn "No published checksum found; skipping verification."
+fi
 
 # ── Install ─────────────────────────────────────────────────────────────────
 install_dir="${DOCKERSMITH_INSTALL_DIR:-$HOME/.local/bin}"

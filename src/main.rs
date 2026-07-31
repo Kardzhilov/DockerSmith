@@ -38,6 +38,9 @@ async fn main() -> Result<()> {
         Some(Command::Doctor) => {
             cli::run_doctor(cfg).await?;
         }
+        Some(Command::NotifyTest) => {
+            cli::run_notify_test(cfg).await?;
+        }
         Some(Command::SelfUpdate) => {
             selfupdate::run(cfg.github_token.as_deref()).await?;
         }

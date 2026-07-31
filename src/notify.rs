@@ -2,17 +2,23 @@
 
 use anyhow::{Context, Result};
 
+use crate::config::NotifyKind;
+
 /// Send a notification with `title` and `body` to the configured URL.
 ///
-/// For ntfy URLs (`https://ntfy.sh/<topic>`), the body is POSTed directly with a
-/// `Title` header. For other URLs, a small JSON payload is POSTed.
-pub async fn notify(url: &str, title: &str, body: &str) -> Result<()> {
+/// ntfy URLs POST the body directly with a `Title` header; webhooks POST a small
+/// JSON payload. `kind` selects the format, or auto-detects from the URL.
+pub async fn notify(url: &str, kind: NotifyKind, title: &str, body: &str) -> Result<()> {
     let client = reqwest::Client::builder()
         .user_agent("dockersmith")
         .build()
         .context("building HTTP client")?;
 
-    let is_ntfy = url.contains("ntfy");
+    let is_ntfy = match kind {
+        NotifyKind::Ntfy => true,
+        NotifyKind::Webhook => false,
+        NotifyKind::Auto => url.contains("ntfy"),
+    };
     let req = if is_ntfy {
         client
             .post(url)

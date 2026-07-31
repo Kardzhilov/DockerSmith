@@ -124,6 +124,7 @@ pub enum ApplyStage {
     Rename,
     Create,
     Start,
+    Verify,
     Cleanup,
     Rollback,
     /// Terminal marker for the whole operation.
@@ -132,13 +133,14 @@ pub enum ApplyStage {
 
 impl ApplyStage {
     /// The ordered checklist of stages shown to the user.
-    pub const SEQUENCE: [ApplyStage; 7] = [
+    pub const SEQUENCE: [ApplyStage; 8] = [
         ApplyStage::Inspect,
         ApplyStage::Pull,
         ApplyStage::Stop,
         ApplyStage::Rename,
         ApplyStage::Create,
         ApplyStage::Start,
+        ApplyStage::Verify,
         ApplyStage::Cleanup,
     ];
 
@@ -151,6 +153,7 @@ impl ApplyStage {
             ApplyStage::Rename => "Set old container aside",
             ApplyStage::Create => "Create new container",
             ApplyStage::Start => "Start new container",
+            ApplyStage::Verify => "Verify it stays up",
             ApplyStage::Cleanup => "Remove old container",
             ApplyStage::Rollback => "Roll back",
             ApplyStage::Done => "Finished",
@@ -290,3 +293,52 @@ impl UpdateInfo {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(cv: &str, lv: &str, cd: &str, ld: &str) -> UpdateInfo {
+        UpdateInfo {
+            status: UpdateStatus::UpdateAvailable,
+            current_version: Some(cv.to_string()),
+            latest_version: Some(lv.to_string()),
+            current_date: Some(cd.to_string()),
+            latest_date: Some(ld.to_string()),
+            changelog_repo: None,
+            local_id: None,
+            checked_at: None,
+        }
+    }
+
+    #[test]
+    fn transition_uses_versions_when_they_differ() {
+        let t = info("1.0", "1.1", "2026-01-01", "2026-02-02").transition();
+        assert_eq!(t.as_deref(), Some("1.0 → 1.1"));
+    }
+
+    #[test]
+    fn transition_falls_back_to_dates_when_versions_match() {
+        let t = info("22.04", "22.04", "2026-07-08", "2026-07-29").transition();
+        assert_eq!(t.as_deref(), Some("2026-07-08 → 2026-07-29"));
+    }
+
+    #[test]
+    fn transition_is_none_when_nothing_changed() {
+        assert_eq!(
+            info("1.0", "1.0", "2026-01-01", "2026-01-01").transition(),
+            None
+        );
+    }
+
+    #[test]
+    fn total_reclaimable_sums_categories() {
+        let u = DiskUsage {
+            images_reclaimable: 10,
+            containers_reclaimable: 5,
+            volumes_reclaimable: 3,
+            build_cache_reclaimable: 2,
+            ..Default::default()
+        };
+        assert_eq!(u.total_reclaimable(), 20);
+    }
+}

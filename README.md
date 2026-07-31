@@ -68,14 +68,19 @@ the Docker socket, with no shelling out to the `docker` CLI.
   command palette) to pull the new image and **recreate the container** in place,
   preserving its volumes, ports, environment, restart policy, and networks. A live
   **progress overview** shows every step (inspect → pull → stop → recreate → start →
-  cleanup) as it completes, streams the pull output, and reports any error clearly.
-  A confirmation is always required, and the previous container is restored
-  automatically if the new one fails to start.
+  verify → cleanup) as it completes, streams the pull output, and reports any error
+  clearly. A confirmation is always required, the new container is health-checked
+  before the old one is discarded, and the previous container is restored
+  automatically if the new one fails to start. Press `A` to apply **all** available
+  updates in one queued batch.
+- **Filter** (`/`) — incrementally narrow the images/containers list by name or image.
 - **Command palette** (`:` or `Ctrl-P`) — fuzzy-search every action.
 - **Scheduled checks + notifications** — periodic background update checks that push
-  to an ntfy topic or webhook.
-- **Multi-host** — manage remote daemons over `unix://`, `tcp://`, or `ssh://`.
-- **Self-update** — `dockersmith self-update` swaps in the latest release binary.
+  to an ntfy topic or webhook (dedup'd; test with `dockersmith notify-test`).
+- **Multi-host** — manage remote daemons over `unix://`, `tcp://`, or `ssh://`, and
+  switch between them live in the TUI with `h`.
+- **Self-update** — `dockersmith self-update` swaps in the latest release binary,
+  verified against its published SHA-256 checksum.
 - **Themes** (`T`) — midnight, solar, gruvbox, mono.
 - **Mouse-driven** — everything is clickable: tabs, list rows (click to select, click
   again for details), footer shortcuts, the prune menu, command palette, and
@@ -139,6 +144,7 @@ dockersmith check --host nas
 dockersmith space           # headless: reclaimable disk usage (docker system df)
 dockersmith apply <name>    # headless: update a container (pull + recreate)
 dockersmith doctor          # verify daemon connectivity
+dockersmith notify-test     # send a test notification to the configured URL
 dockersmith self-update     # update the binary to the latest release
 ```
 
@@ -147,16 +153,22 @@ dockersmith self-update     # update the binary to the latest release
 | Key | Action |
 | --- | --- |
 | `⇥` / `1`–`3` | switch tab (Images · Containers · Space) |
-| `↑↓` / `j k` | move selection |
+| `↑↓` / `j k` | move selection · `g`/`G` top/bottom |
+| `/` | filter the current list |
 | `r` | refresh |
 | `u` / `U` | check update (selected / all) |
 | `⏎` | update details (current→latest version/date + changelog) |
-| `a` | apply update (pull + recreate container) |
-| `s` · `R` · `x` | start/stop · restart · remove container |
+| `a` | apply update (containers) · pull image (images) |
+| `A` | apply all available updates |
+| `i` | container details (ports, mounts, networks…) |
+| `s` · `R` · `x` | start/stop · restart · remove |
 | `L` · `w` | logs · changelog |
-| `d` | defer update 30 days |
+| `d` | defer update 30 days (toggle) |
 | `p` | prune menu |
-| `:` / `Ctrl-P` | command palette |
+| `o` / `O` | cycle sort column / reverse direction |
+| `h` | switch host |
+| `y` | select mode (mouse off, so you can copy text) |
+| `:` / `Ctrl-P` | command palette (fuzzy) |
 | `T` · `?` · `q` | theme · help · quit |
 
 Everything is also **mouse-clickable** — tabs, rows, the footer shortcuts, and every
@@ -168,15 +180,17 @@ Config lives at `~/.config/dockersmith/config.toml` (created on first run):
 
 ```toml
 theme = "midnight"          # midnight | solar | gruvbox | mono
+check_on_start = false      # run a full update check automatically on launch
 
 [notify]
 url = "https://ntfy.sh/my-private-topic"   # optional
+kind = "auto"               # auto | ntfy | webhook
 
 [schedule]
 enabled = false
 interval_minutes = 360
 
-# Remote/extra hosts (used by --host and the TUI)
+# Remote/extra hosts (used by --host and the in-app host switcher, key `h`)
 [[hosts]]
 name = "nas"
 endpoint = "ssh://user@nas"
