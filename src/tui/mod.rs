@@ -1709,13 +1709,33 @@ impl App {
 }
 
 /// Enter raw mode + alternate screen with mouse capture.
+///
+/// Also installs a panic hook that restores the terminal before the default hook
+/// prints, so a panic anywhere in the app never leaves the user's shell in raw
+/// mode with mouse reporting on.
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = restore_raw_terminal();
+        default_hook(info);
+    }));
+
     let backend = CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend)?;
     Ok(terminal)
+}
+
+/// Low-level terminal restore, independent of any `Terminal` handle so it can run
+/// from the panic hook. Best-effort: ignores errors from an already-broken tty.
+fn restore_raw_terminal() -> io::Result<()> {
+    let mut stdout = io::stdout();
+    execute!(stdout, LeaveAlternateScreen, DisableMouseCapture)?;
+    disable_raw_mode()?;
+    Ok(())
 }
 
 /// Restore the terminal to its normal state.
