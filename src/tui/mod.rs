@@ -134,6 +134,8 @@ pub enum Overlay {
     UpdateDetails,
     /// Live progress of an in-flight container update.
     ApplyProgress,
+    /// Live progress of an in-flight prune operation.
+    PruneProgress,
     /// A yes/no confirmation, carrying the action to run on confirm.
     Confirm(ConfirmAction),
 }
@@ -321,6 +323,74 @@ fn step_status(state: &StageState) -> StepStatus {
     }
 }
 
+/// One category of unused data to prune.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneKind {
+    Containers,
+    Images(bool),
+    Volumes,
+    BuildCache,
+}
+
+impl PruneKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            PruneKind::Containers => "Remove stopped containers",
+            PruneKind::Images(false) => "Remove dangling images",
+            PruneKind::Images(true) => "Remove unused images",
+            PruneKind::Volumes => "Remove unused volumes",
+            PruneKind::BuildCache => "Clear build cache",
+        }
+    }
+}
+
+/// One step of a prune run: its label, live status, and result detail.
+#[derive(Debug, Clone)]
+pub struct PruneStep {
+    pub label: &'static str,
+    pub status: StepStatus,
+    /// Freed amount on success, or the error message on failure.
+    pub detail: String,
+}
+
+/// Live state of an in-progress (or finished) prune run.
+#[derive(Debug, Clone)]
+pub struct PruneState {
+    pub title: String,
+    pub steps: Vec<PruneStep>,
+    pub total_freed: i64,
+    pub failures: usize,
+    pub finished: bool,
+}
+
+impl PruneState {
+    fn new(title: String, kinds: &[PruneKind]) -> Self {
+        Self {
+            title,
+            steps: kinds
+                .iter()
+                .map(|k| PruneStep {
+                    label: k.label(),
+                    status: StepStatus::Pending,
+                    detail: String::new(),
+                })
+                .collect(),
+            total_freed: 0,
+            failures: 0,
+            finished: false,
+        }
+    }
+}
+
+/// A progress event from a background prune task.
+#[derive(Debug, Clone)]
+pub enum PruneEvent {
+    Start(usize),
+    Done(usize, i64),
+    Failed(usize, String),
+    Finished,
+}
+
 /// Compare two optional strings, ordering `None` last.
 fn opt_cmp(a: &Option<String>, b: &Option<String>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
@@ -360,6 +430,8 @@ enum AppEvent {
     Stats(String, ContainerStats),
     /// A structured container-update progress event.
     Apply(ApplyProgress),
+    /// A structured prune progress event.
+    Prune(PruneEvent),
     /// A transient status message.
     Message(String),
 }
@@ -411,6 +483,9 @@ pub struct App {
     /// State of an in-progress or finished container update.
     apply: Option<ApplyState>,
 
+    /// State of an in-progress or finished prune run.
+    prune: Option<PruneState>,
+
     /// Clickable regions recorded during the last render.
     regions: Vec<ClickRegion>,
 
@@ -453,6 +528,7 @@ pub async fn run(config: Config) -> Result<()> {
         palette_query: String::new(),
         palette_index: 0,
         apply: None,
+        prune: None,
         regions: Vec::new(),
         mouse_enabled: true,
         config,
@@ -605,6 +681,9 @@ impl App {
     pub fn apply(&self) -> Option<&ApplyState> {
         self.apply.as_ref()
     }
+    pub fn prune(&self) -> Option<&PruneState> {
+        self.prune.as_ref()
+    }
     pub fn palette_index(&self) -> usize {
         self.palette_index
     }
@@ -742,6 +821,35 @@ impl App {
                 if finished {
                     // Refresh the container/image lists after the update settles.
                     self.spawn_reload();
+                }
+            }
+            AppEvent::Prune(event) => {
+                if let Some(p) = self.prune.as_mut() {
+                    match event {
+                        PruneEvent::Start(i) => {
+                            if let Some(s) = p.steps.get_mut(i) {
+                                s.status = StepStatus::Running;
+                            }
+                        }
+                        PruneEvent::Done(i, freed) => {
+                            if let Some(s) = p.steps.get_mut(i) {
+                                s.status = StepStatus::Done;
+                                s.detail = format!("freed {}", crate::util::format_bytes(freed));
+                            }
+                            p.total_freed += freed;
+                        }
+                        PruneEvent::Failed(i, err) => {
+                            if let Some(s) = p.steps.get_mut(i) {
+                                s.status = StepStatus::Failed;
+                                s.detail = err;
+                            }
+                            p.failures += 1;
+                        }
+                        PruneEvent::Finished => {
+                            p.finished = true;
+                            self.spawn_reload();
+                        }
+                    }
                 }
             }
             AppEvent::Message(msg) => {
@@ -898,6 +1006,13 @@ impl App {
                     self.overlay = Overlay::None;
                 }
             }
+            Overlay::PruneProgress => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter)
+                    && self.prune.as_ref().map(|p| p.finished).unwrap_or(true)
+                {
+                    self.overlay = Overlay::None;
+                }
+            }
             Overlay::Palette => match key.code {
                 KeyCode::Esc => self.overlay = Overlay::None,
                 KeyCode::Enter => {
@@ -955,9 +1070,12 @@ impl App {
                         // dismissed by a stray click).
                         let apply_running = matches!(self.overlay, Overlay::ApplyProgress)
                             && self.apply.as_ref().map(|a| !a.finished).unwrap_or(false);
+                        let prune_running = matches!(self.overlay, Overlay::PruneProgress)
+                            && self.prune.as_ref().map(|p| !p.finished).unwrap_or(false);
                         if self.overlay != Overlay::None
                             && !matches!(self.overlay, Overlay::Confirm(_))
                             && !apply_running
+                            && !prune_running
                         {
                             self.overlay = Overlay::None;
                             self.overlay_view.clear();
@@ -1450,62 +1568,27 @@ impl App {
                 self.schedule_reload();
             }
             ConfirmAction::PruneImages(all) => {
-                tokio::spawn(async move {
-                    let msg = match client.prune_images(all).await {
-                        Ok(freed) => format!("images pruned · {}", crate::util::format_bytes(freed)),
-                        Err(e) => format!("error: {e}"),
-                    };
-                    let _ = tx.send(AppEvent::Message(msg));
-                });
-                self.schedule_reload();
+                self.start_prune("Pruning images", vec![PruneKind::Images(all)]);
             }
             ConfirmAction::PruneContainers => {
-                tokio::spawn(async move {
-                    let msg = match client.prune_containers().await {
-                        Ok(freed) => {
-                            format!("containers pruned · {}", crate::util::format_bytes(freed))
-                        }
-                        Err(e) => format!("error: {e}"),
-                    };
-                    let _ = tx.send(AppEvent::Message(msg));
-                });
-                self.schedule_reload();
+                self.start_prune("Pruning containers", vec![PruneKind::Containers]);
             }
             ConfirmAction::PruneVolumes => {
-                tokio::spawn(async move {
-                    let msg = match client.prune_volumes().await {
-                        Ok(freed) => format!("volumes pruned · {}", crate::util::format_bytes(freed)),
-                        Err(e) => format!("error: {e}"),
-                    };
-                    let _ = tx.send(AppEvent::Message(msg));
-                });
-                self.schedule_reload();
+                self.start_prune("Pruning volumes", vec![PruneKind::Volumes]);
             }
             ConfirmAction::PruneBuildCache => {
-                tokio::spawn(async move {
-                    let msg = match client.prune_build_cache().await {
-                        Ok(freed) => {
-                            format!("build cache pruned · {}", crate::util::format_bytes(freed))
-                        }
-                        Err(e) => format!("error: {e}"),
-                    };
-                    let _ = tx.send(AppEvent::Message(msg));
-                });
-                self.schedule_reload();
+                self.start_prune("Pruning build cache", vec![PruneKind::BuildCache]);
             }
             ConfirmAction::PruneAll => {
-                tokio::spawn(async move {
-                    let mut freed = 0i64;
-                    freed += client.prune_containers().await.unwrap_or(0);
-                    freed += client.prune_images(true).await.unwrap_or(0);
-                    freed += client.prune_volumes().await.unwrap_or(0);
-                    freed += client.prune_build_cache().await.unwrap_or(0);
-                    let _ = tx.send(AppEvent::Message(format!(
-                        "pruned everything unused · {}",
-                        crate::util::format_bytes(freed)
-                    )));
-                });
-                self.schedule_reload();
+                self.start_prune(
+                    "Pruning everything unused",
+                    vec![
+                        PruneKind::Containers,
+                        PruneKind::Images(true),
+                        PruneKind::Volumes,
+                        PruneKind::BuildCache,
+                    ],
+                );
             }
             ConfirmAction::ApplyUpdate(id, image) => {
                 self.apply = Some(ApplyState::new(format!("Updating {image}")));
@@ -1520,6 +1603,31 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Kick off a prune run with a live progress overlay.
+    fn start_prune(&mut self, title: &str, kinds: Vec<PruneKind>) {
+        self.prune = Some(PruneState::new(title.to_string(), &kinds));
+        self.overlay = Overlay::PruneProgress;
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            for (i, kind) in kinds.iter().enumerate() {
+                let _ = tx.send(AppEvent::Prune(PruneEvent::Start(i)));
+                let result = match kind {
+                    PruneKind::Containers => client.prune_containers().await,
+                    PruneKind::Images(all) => client.prune_images(*all).await,
+                    PruneKind::Volumes => client.prune_volumes().await,
+                    PruneKind::BuildCache => client.prune_build_cache().await,
+                };
+                let event = match result {
+                    Ok(freed) => PruneEvent::Done(i, freed),
+                    Err(e) => PruneEvent::Failed(i, e.to_string()),
+                };
+                let _ = tx.send(AppEvent::Prune(event));
+            }
+            let _ = tx.send(AppEvent::Prune(PruneEvent::Finished));
+        });
     }
 
     /// Trigger a reload shortly after a mutating action so the UI catches up.

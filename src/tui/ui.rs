@@ -55,6 +55,7 @@ pub fn draw(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
         Overlay::Palette => draw_palette(f, app, regions),
         Overlay::UpdateDetails => draw_update_details(f, app, regions),
         Overlay::ApplyProgress => draw_apply_progress(f, app),
+        Overlay::PruneProgress => draw_prune_progress(f, app),
         Overlay::Confirm(action) => draw_confirm(f, app, action, regions),
         Overlay::Logs | Overlay::Changelog => draw_scroll_overlay(f, app),
     }
@@ -961,6 +962,99 @@ fn draw_apply_progress(f: &mut Frame, app: &App) {
     f.render_widget(
         Paragraph::new(lines)
             .block(overlay_block(theme, " Applying update "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_prune_progress(f: &mut Frame, app: &App) {
+    let theme = app.theme();
+    let Some(p) = app.prune() else {
+        return;
+    };
+    let area = centered_rect(64, 50, f.area());
+    f.render_widget(Clear, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        p.title.clone(),
+        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+
+    for step in &p.steps {
+        let (icon, color) = step_icon(theme, step.status);
+        let label_color = if step.status == StepStatus::Pending {
+            theme.dim
+        } else {
+            theme.fg
+        };
+        let mut spans = vec![
+            Span::styled(format!("  {icon}  "), Style::default().fg(color)),
+            Span::styled(step.label.to_string(), Style::default().fg(label_color)),
+        ];
+        if !step.detail.is_empty() {
+            let detail_color = if step.status == StepStatus::Failed {
+                theme.err
+            } else {
+                theme.dim
+            };
+            spans.push(Span::styled(
+                format!("  · {}", step.detail),
+                Style::default().fg(detail_color),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    lines.push(Line::from(""));
+
+    // Overall progress bar.
+    let done = p
+        .steps
+        .iter()
+        .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Failed))
+        .count();
+    let total = p.steps.len().max(1);
+    let bar_width = 30usize;
+    let filled = bar_width * done / total;
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("  [{}{}]", "█".repeat(filled), "░".repeat(bar_width - filled)),
+            Style::default().fg(theme.accent),
+        ),
+        Span::styled(
+            format!(" {done}/{total} · freed {}", format_bytes(p.total_freed)),
+            Style::default().fg(theme.fg),
+        ),
+    ]));
+    lines.push(Line::from(""));
+
+    let footer = if !p.finished {
+        Span::styled("working…".to_string(), Style::default().fg(theme.accent))
+    } else if p.failures == 0 {
+        Span::styled(
+            format!(
+                "✔ prune complete — freed {} — press Esc to close",
+                format_bytes(p.total_freed)
+            ),
+            Style::default().fg(theme.ok),
+        )
+    } else {
+        Span::styled(
+            format!(
+                "⚠ finished with {} error(s) — freed {} — press Esc to close",
+                p.failures,
+                format_bytes(p.total_freed)
+            ),
+            Style::default().fg(theme.err),
+        )
+    };
+    lines.push(Line::from(footer));
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(overlay_block(theme, " Pruning "))
             .wrap(Wrap { trim: false }),
         area,
     );
