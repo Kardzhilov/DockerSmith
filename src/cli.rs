@@ -2,8 +2,9 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use futures_util::StreamExt;
 
-use crate::config::Config;
+use crate::config::{update_cache_key, Config, State};
 use crate::docker::DockerClient;
 use crate::util::format_bytes;
 
@@ -62,19 +63,47 @@ async fn connect(cfg: &Config, host: Option<String>) -> Result<DockerClient> {
 
 /// `dockersmith check`
 pub async fn run_check(cfg: Config, host: Option<String>) -> Result<()> {
+    let host_name = host.clone().unwrap_or_else(|| "local".to_string());
     let client = connect(&cfg, host).await?;
     let containers = client.list_containers(true).await?;
+    let mut state = State::load();
 
     println!(
         "Checking {} container(s) for updates...\n",
         containers.len()
     );
 
+    let mut seen = std::collections::HashSet::new();
+    let targets: Vec<_> = containers
+        .iter()
+        .filter(|container| !state.is_deferred(&container.image))
+        .filter(|container| {
+            seen.insert(update_cache_key(
+                &host_name,
+                &container.image,
+                &container.image_id,
+            ))
+        })
+        .cloned()
+        .collect();
+    let results = futures_util::stream::iter(targets)
+        .map(|container| {
+            let client = client.clone();
+            async move {
+                let info = client
+                    .check_update_detailed(&container.image_id, &container.image)
+                    .await;
+                (container, info)
+            }
+        })
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
+
     let mut updates = 0usize;
-    for c in &containers {
-        let info = client.check_update_detailed(&c.image_id, &c.image).await;
+    for (c, info) in results {
         use crate::docker::model::UpdateStatus;
-        match info.status {
+        match &info.status {
             UpdateStatus::UpdateAvailable => {
                 updates += 1;
                 let detail = info
@@ -98,7 +127,15 @@ pub async fn run_check(cfg: Config, host: Option<String>) -> Result<()> {
                 println!("  ?        {:<24} {}  ({e})", c.display_name(), c.image);
             }
         }
+        if !matches!(info.status, UpdateStatus::Error(_)) {
+            state
+                .update_cache
+                .insert(update_cache_key(&host_name, &c.image, &c.image_id), info);
+        }
     }
+
+    state.record_check(&host_name);
+    state.save()?;
 
     println!();
     if updates == 0 {

@@ -76,7 +76,8 @@ the Docker socket, with no shelling out to the `docker` CLI.
 - **Filter** (`/`) — incrementally narrow the images/containers list by name or image.
 - **Command palette** (`:` or `Ctrl-P`) — fuzzy-search every action.
 - **Scheduled checks + notifications** — periodic background update checks that push
-  to an ntfy topic or webhook (dedup'd; test with `dockersmith notify-test`).
+  to an ntfy topic or webhook across every configured host (digest-deduped with
+  bounded concurrency; test with `dockersmith notify-test`).
 - **Multi-host** — manage remote daemons over `unix://`, `tcp://`, or `ssh://`, and
   switch between them live in the TUI with `h`.
 - **Self-update** — `dockersmith self-update` swaps in the latest release binary,
@@ -180,7 +181,8 @@ Config lives at `~/.config/dockersmith/config.toml` (created on first run):
 
 ```toml
 theme = "midnight"          # midnight | solar | gruvbox | mono
-check_on_start = false      # run a full update check automatically on launch
+check_on_start = true       # run a full update check automatically on launch
+cache_ttl_minutes = 360     # older saved verdicts render as stale
 
 [notify]
 url = "https://ntfy.sh/my-private-topic"   # optional
@@ -197,8 +199,14 @@ endpoint = "ssh://user@nas"
 ```
 
 Runtime state (deferred updates, changelog source overrides, and remembered update
-check results) is stored separately in `~/.config/dockersmith/state.json`. Cached
-results are automatically invalidated when the underlying local image changes.
+check results) is stored separately in `~/.config/dockersmith/state.json`. Verdicts
+are isolated by host, image reference, and local image ID; expired entries render as
+stale and are refreshed automatically on startup. Removed hosts and images are
+pruned from the cache.
+
+Registry checks and pulls use credentials from Docker's standard `config.json`,
+including `credHelpers` and `credsStore`. Unknown DockerSmith config keys produce a
+warning instead of being silently ignored.
 
 ## 🔍 How update checking works
 

@@ -5,6 +5,7 @@ mod ui;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Stdout};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -23,8 +24,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Terminal;
 use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::Semaphore;
 
-use crate::config::{Config, State};
+use crate::config::{update_cache_host, update_cache_key, Config, State};
 use crate::docker::model::{UpdateInfo, UpdateStatus};
 use crate::docker::{
     ApplyProgress, ApplyStage, ContainerInfo, ContainerStats, DiskUsage, DockerClient, ImageInfo,
@@ -501,8 +503,8 @@ fn update_rank(info: Option<&UpdateInfo>) -> u8 {
 enum AppEvent {
     Input(CEvent),
     Tick,
-    /// An update check completed for an image reference.
-    UpdateResult(String, UpdateInfo),
+    /// An update check completed for a host/reference/local-image cache key.
+    UpdateResult(String, String, UpdateInfo),
     /// Data reloaded from the daemon.
     Reloaded(ReloadData),
     /// Container logs loaded.
@@ -553,7 +555,7 @@ pub struct App {
     sort_images: (SortKey, bool),
     sort_containers: (SortKey, bool),
 
-    /// image reference -> latest known update status.
+    /// host/reference/local-image key -> latest known update status.
     updates: HashMap<String, UpdateInfo>,
     /// image reference -> latest stats sample.
     stats: HashMap<String, ContainerStats>,
@@ -608,6 +610,9 @@ pub struct App {
     state_dirty: bool,
     last_state_save: Instant,
 
+    /// Shared cap for manual/startup registry checks.
+    update_limit: Arc<Semaphore>,
+
     tx: UnboundedSender<AppEvent>,
 }
 
@@ -619,7 +624,10 @@ pub async fn run(config: Config) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
 
     let theme = Theme::by_name(&config.theme);
-    let state = State::load();
+    let mut state = State::load();
+    let mut configured_host_names = vec!["local".to_string()];
+    configured_host_names.extend(config.hosts.iter().map(|host| host.name.clone()));
+    state.prune_update_cache(&configured_host_names);
     // Restore previously fetched update results so they show immediately.
     let updates = state.update_cache.clone();
     // Host list: the local socket first, then any configured remotes.
@@ -667,6 +675,7 @@ pub async fn run(config: Config) -> Result<()> {
         list_offset: Cell::new(0),
         state_dirty: false,
         last_state_save: Instant::now(),
+        update_limit: Arc::new(Semaphore::new(4)),
         config,
         tx: tx.clone(),
     };
@@ -700,7 +709,14 @@ pub async fn run(config: Config) -> Result<()> {
 
     // Scheduled background update checks + notifications.
     if app.config.schedule.enabled {
-        let client = app.client.clone();
+        let local_client = app.client.clone();
+        let mut scheduled_hosts = vec![("local".to_string(), None)];
+        scheduled_hosts.extend(
+            app.config
+                .hosts
+                .iter()
+                .map(|host| (host.name.clone(), Some(host.endpoint.clone()))),
+        );
         let interval = Duration::from_secs(app.config.schedule.interval_minutes.max(1) * 60);
         let notify = app.config.notify.clone();
         let scheduler_tx = tx.clone();
@@ -714,22 +730,62 @@ pub async fn run(config: Config) -> Result<()> {
                 ticker.tick().await;
                 // Reload state each tick so runtime deferrals are respected.
                 let state = State::load();
-                let containers = client.list_containers(true).await.unwrap_or_default();
                 let mut fresh = Vec::new();
-                for c in &containers {
-                    if state.is_deferred(&c.image) {
-                        continue;
-                    }
-                    let info = client.check_update_detailed(&c.image_id, &c.image).await;
-                    if info.status != UpdateStatus::UpdateAvailable {
-                        continue;
-                    }
-                    let _ =
-                        scheduler_tx.send(AppEvent::UpdateResult(c.image.clone(), info.clone()));
-                    let signature = info.latest_label().unwrap_or_default();
-                    if notified.get(&c.image) != Some(&signature) {
-                        notified.insert(c.image.clone(), signature);
-                        fresh.push(format!("{} ({})", c.name, c.image));
+                for (host_name, endpoint) in &scheduled_hosts {
+                    let client = match endpoint {
+                        Some(endpoint) => match DockerClient::connect(endpoint).await {
+                            Ok(client) => client,
+                            Err(error) => {
+                                let _ = scheduler_tx.send(AppEvent::Message(format!(
+                                    "scheduler: {host_name}: {error}"
+                                )));
+                                continue;
+                            }
+                        },
+                        None => local_client.clone(),
+                    };
+                    let containers = client.list_containers(true).await.unwrap_or_default();
+                    let checks = futures_util::stream::iter(
+                        containers
+                            .into_iter()
+                            .filter(|c| !state.is_deferred(&c.image)),
+                    )
+                    .map(|container| {
+                        let client = client.clone();
+                        async move {
+                            let info = client
+                                .check_update_detailed(&container.image_id, &container.image)
+                                .await;
+                            (container, info)
+                        }
+                    })
+                    .buffer_unordered(4)
+                    .collect::<Vec<_>>()
+                    .await;
+                    for (container, info) in checks {
+                        let key =
+                            update_cache_key(host_name, &container.image, &container.image_id);
+                        let _ = scheduler_tx.send(AppEvent::UpdateResult(
+                            key.clone(),
+                            container.image.clone(),
+                            info.clone(),
+                        ));
+                        if info.status == UpdateStatus::UpdateAvailable {
+                            let signature = format!(
+                                "{}:{:?}:{:?}:{:?}",
+                                container.image_id,
+                                info.remote_digest,
+                                info.latest_label(),
+                                info.latest_date
+                            );
+                            if notified.get(&key) != Some(&signature) {
+                                notified.insert(key, signature);
+                                fresh.push(format!(
+                                    "{host_name}: {} ({})",
+                                    container.name, container.image
+                                ));
+                            }
+                        }
                     }
                 }
                 if !fresh.is_empty() {
@@ -799,15 +855,43 @@ impl App {
     pub fn sort(&self) -> (SortKey, bool) {
         self.sort_state(self.tab)
     }
-    pub fn updates(&self) -> &HashMap<String, UpdateInfo> {
-        &self.updates
+    fn host_name(&self) -> &str {
+        &self.hosts[self.host_index].0
+    }
+    pub fn image_update(&self, image: &ImageInfo) -> Option<&UpdateInfo> {
+        let reference = image.primary_reference()?;
+        self.updates
+            .get(&update_cache_key(self.host_name(), &reference, &image.id))
+    }
+    pub fn container_update(&self, container: &ContainerInfo) -> Option<&UpdateInfo> {
+        self.updates.get(&update_cache_key(
+            self.host_name(),
+            &container.image,
+            &container.image_id,
+        ))
+    }
+    pub fn update_is_stale(&self, info: &UpdateInfo) -> bool {
+        let Some(checked_at) = info.checked_at else {
+            return !matches!(info.status, UpdateStatus::Checking);
+        };
+        let ttl = chrono::Duration::minutes(self.config.cache_ttl_minutes as i64);
+        chrono::Utc::now().signed_duration_since(checked_at) > ttl
     }
 
     /// The selected row's image reference plus its update info, if any.
     pub fn selected_update(&self) -> Option<(String, Option<&UpdateInfo>)> {
-        let image = self.selected_image_ref()?;
-        let info = self.updates.get(&image);
-        Some((image, info))
+        match self.tab {
+            Tab::Images => {
+                let image = self.selected_image()?;
+                let reference = image.primary_reference()?;
+                Some((reference, self.image_update(&image)))
+            }
+            Tab::Containers => {
+                let container = self.selected_container()?;
+                Some((container.image.clone(), self.container_update(&container)))
+            }
+            Tab::Space => None,
+        }
     }
     pub fn stats(&self) -> &HashMap<String, ContainerStats> {
         &self.stats
@@ -1041,21 +1125,26 @@ impl App {
                     self.last_state_save = Instant::now();
                 }
             }
-            AppEvent::UpdateResult(image, info) => {
+            AppEvent::UpdateResult(key, reference, info) => {
                 if info.status == UpdateStatus::UpdateAvailable {
                     let detail = info
                         .transition()
                         .map(|t| format!(": {t}"))
                         .unwrap_or_default();
-                    self.status_message = format!("update available: {image}{detail}");
+                    self.status_message = format!("update available: {reference}{detail}");
                 }
                 // Persist conclusive results (not transient errors) so they
                 // survive restarts. Debounced via the tick loop to avoid churn.
                 if !matches!(info.status, UpdateStatus::Error(_)) {
-                    self.state.update_cache.insert(image.clone(), info.clone());
+                    self.state.update_cache.insert(key.clone(), info.clone());
+                    if let Some(host) = update_cache_host(&key) {
+                        self.state
+                            .last_checks
+                            .insert(host.to_string(), chrono::Utc::now());
+                    }
                     self.state_dirty = true;
                 }
-                self.updates.insert(image, info);
+                self.updates.insert(key, info);
             }
             AppEvent::Reloaded(data) => {
                 self.images = data.images;
@@ -1066,7 +1155,7 @@ impl App {
                 self.clamp_selection();
                 let checked = self
                     .state
-                    .last_check
+                    .last_check_for(self.host_name())
                     .map(|t| format!(" · checked {}", crate::util::format_relative(t)))
                     .unwrap_or_default();
                 self.status_message = format!(
@@ -1102,6 +1191,7 @@ impl App {
                 self.filter.clear();
                 self.filter_active = false;
                 self.selected = 0;
+                self.pending_startup_check = self.config.check_on_start;
                 self.status_message = format!("host: {}", self.hosts[index].0);
                 self.spawn_reload();
             }
@@ -1657,6 +1747,7 @@ impl App {
     /// Re-sort both lists in place, keeping the current selection on the same item.
     fn apply_sort(&mut self) {
         let keep = self.selected_id();
+        let host = self.host_name().to_string();
 
         let (ikey, idesc) = self.sort_images;
         let updates = std::mem::take(&mut self.updates);
@@ -1672,8 +1763,12 @@ impl App {
                 SortKey::Source => a.source_short().cmp(&b.source_short()),
                 SortKey::Size => a.size.cmp(&b.size),
                 SortKey::Update => {
-                    let ra = a.primary_reference().and_then(|r| updates.get(&r));
-                    let rb = b.primary_reference().and_then(|r| updates.get(&r));
+                    let ra = a
+                        .primary_reference()
+                        .and_then(|r| updates.get(&update_cache_key(&host, &r, &a.id)));
+                    let rb = b
+                        .primary_reference()
+                        .and_then(|r| updates.get(&update_cache_key(&host, &r, &b.id)));
                     update_rank(ra).cmp(&update_rank(rb))
                 }
                 _ => a
@@ -1711,8 +1806,8 @@ impl App {
                     ma.cmp(&mb)
                 }
                 SortKey::Update => {
-                    let ra = updates.get(&a.image);
-                    let rb = updates.get(&b.image);
+                    let ra = updates.get(&update_cache_key(&host, &a.image, &a.image_id));
+                    let rb = updates.get(&update_cache_key(&host, &b.image, &b.image_id));
                     update_rank(ra).cmp(&update_rank(rb))
                 }
                 _ => a
@@ -1807,10 +1902,9 @@ impl App {
 
     fn check_selected_update(&mut self) {
         if let Some((local, registry)) = self.selected_check_target() {
-            self.updates.insert(
-                registry.clone(),
-                UpdateInfo::from_status(UpdateStatus::Checking),
-            );
+            let key = update_cache_key(self.host_name(), &registry, &local);
+            self.updates
+                .insert(key, UpdateInfo::from_status(UpdateStatus::Checking));
             self.spawn_update_check(local, registry);
         }
     }
@@ -1829,15 +1923,17 @@ impl App {
                 .collect(),
             Tab::Space => return,
         };
+        let host = self.host_name().to_string();
+        self.state.record_check(&host);
+        self.state_dirty = true;
         self.status_message = format!("Checking {} images…", targets.len());
         for (local, registry) in targets {
             if self.state.is_deferred(&registry) {
                 continue;
             }
-            self.updates.insert(
-                registry.clone(),
-                UpdateInfo::from_status(UpdateStatus::Checking),
-            );
+            let key = update_cache_key(self.host_name(), &registry, &local);
+            self.updates
+                .insert(key, UpdateInfo::from_status(UpdateStatus::Checking));
             self.spawn_update_check(local, registry);
         }
     }
@@ -1845,9 +1941,14 @@ impl App {
     fn spawn_update_check(&self, local: String, registry: String) {
         let client = self.client.clone();
         let tx = self.tx.clone();
+        let key = update_cache_key(self.host_name(), &registry, &local);
+        let update_limit = self.update_limit.clone();
         tokio::spawn(async move {
+            let Ok(_permit) = update_limit.acquire_owned().await else {
+                return;
+            };
             let info = client.check_update_detailed(&local, &registry).await;
-            let _ = tx.send(AppEvent::UpdateResult(registry, info));
+            let _ = tx.send(AppEvent::UpdateResult(key, registry, info));
         });
     }
 
@@ -1873,7 +1974,7 @@ impl App {
             .iter()
             .filter(|c| {
                 matches!(
-                    self.updates.get(&c.image).map(|u| &u.status),
+                    self.container_update(c).map(|u| &u.status),
                     Some(UpdateStatus::UpdateAvailable)
                 )
             })
@@ -2060,17 +2161,17 @@ impl App {
         if targets.is_empty() {
             return;
         }
-        self.state.last_check = Some(chrono::Utc::now());
+        let host = self.host_name().to_string();
+        self.state.record_check(&host);
         let _ = self.state.save();
         self.status_message = format!("checking {} container(s)…", targets.len());
         for (local, registry) in targets {
             if self.state.is_deferred(&registry) {
                 continue;
             }
-            self.updates.insert(
-                registry.clone(),
-                UpdateInfo::from_status(UpdateStatus::Checking),
-            );
+            let key = update_cache_key(self.host_name(), &registry, &local);
+            self.updates
+                .insert(key, UpdateInfo::from_status(UpdateStatus::Checking));
             self.spawn_update_check(local, registry);
         }
     }
@@ -2299,28 +2400,27 @@ impl App {
         });
     }
 
-    /// Drop cached update results whose local image id has since changed.
+    /// Drop active-host cache entries whose image id is no longer present.
     fn invalidate_stale_updates(&mut self) {
-        let mut id_by_ref: HashMap<String, String> = HashMap::new();
+        let mut valid = std::collections::HashSet::new();
         for img in &self.images {
             if let Some(reference) = img.primary_reference() {
-                id_by_ref.insert(reference, img.id.clone());
+                valid.insert(update_cache_key(self.host_name(), &reference, &img.id));
             }
         }
-        let stale: Vec<String> = self
-            .updates
-            .iter()
-            .filter_map(
-                |(reference, info)| match (&info.local_id, id_by_ref.get(reference)) {
-                    (Some(cached), Some(current)) if cached != current => Some(reference.clone()),
-                    _ => None,
-                },
-            )
-            .collect();
-        for reference in stale {
-            self.updates.remove(&reference);
-            self.state.update_cache.remove(&reference);
+        for container in &self.containers {
+            valid.insert(update_cache_key(
+                self.host_name(),
+                &container.image,
+                &container.image_id,
+            ));
         }
+        let prefix = format!("v2|{}|", self.host_name());
+        self.updates
+            .retain(|key, _| !key.starts_with(&prefix) || valid.contains(key));
+        self.state
+            .update_cache
+            .retain(|key, _| !key.starts_with(&prefix) || valid.contains(key));
     }
 
     /// Render release notes into styled, markdown-formatted lines.
@@ -2492,6 +2592,7 @@ mod tests {
             list_offset: Cell::new(0),
             state_dirty: false,
             last_state_save: Instant::now(),
+            update_limit: Arc::new(Semaphore::new(4)),
             config: Config::default(),
             tx,
         }

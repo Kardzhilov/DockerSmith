@@ -244,6 +244,9 @@ pub struct UpdateInfo {
     /// The local image id this result was computed against (for cache staleness).
     #[serde(default)]
     pub local_id: Option<String>,
+    /// Registry manifest digest observed during the check.
+    #[serde(default)]
+    pub remote_digest: Option<String>,
     /// When this check completed.
     #[serde(default)]
     pub checked_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -260,6 +263,7 @@ impl UpdateInfo {
             latest_date: None,
             changelog_repo: None,
             local_id: None,
+            remote_digest: None,
             checked_at: None,
         }
     }
@@ -306,6 +310,7 @@ mod tests {
             latest_date: Some(ld.to_string()),
             changelog_repo: None,
             local_id: None,
+            remote_digest: None,
             checked_at: None,
         }
     }

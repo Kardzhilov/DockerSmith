@@ -137,14 +137,17 @@ fn draw_images(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
         .enumerate()
         .map(|(i, img)| {
             let reference = img.primary_reference();
-            let info = reference
-                .as_ref()
-                .and_then(|r| app.updates().get(r).cloned());
+            let info = app.image_update(img).cloned();
             let deferred = reference.as_ref().and_then(|r| app.deferred_days_left(r));
             let style = row_style(theme, i == app.selected());
             let update = match deferred {
                 Some(days) => deferred_cell(theme, days, w(5)),
-                None => update_cell(theme, info.as_ref(), w(5)),
+                None => update_cell(
+                    theme,
+                    info.as_ref(),
+                    info.as_ref().is_some_and(|i| app.update_is_stale(i)),
+                    w(5),
+                ),
             };
             Row::new(vec![
                 Cell::from(truncate_ellipsis(&img.short_name(), w(0))),
@@ -208,7 +211,7 @@ fn draw_containers(
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let info = app.updates().get(&c.image).cloned();
+            let info = app.container_update(c).cloned();
             let deferred = app.deferred_days_left(&c.image);
             let (cpu, mem) = match app.stats().get(&c.id) {
                 Some(s) => (
@@ -229,7 +232,12 @@ fn draw_containers(
             };
             let update = match deferred {
                 Some(days) => deferred_cell(theme, days, w(5)),
-                None => update_cell(theme, info.as_ref(), w(5)),
+                None => update_cell(
+                    theme,
+                    info.as_ref(),
+                    info.as_ref().is_some_and(|i| app.update_is_stale(i)),
+                    w(5),
+                ),
             };
             Row::new(vec![
                 Cell::from(truncate_ellipsis(&c.display_name(), w(0))),
@@ -982,27 +990,36 @@ fn row_style(theme: &crate::theme::Theme, selected: bool) -> Style {
 fn update_cell(
     theme: &crate::theme::Theme,
     info: Option<&UpdateInfo>,
+    stale: bool,
     width: usize,
 ) -> Line<'static> {
     let Some(info) = info else {
         return Line::from(Span::styled("-", Style::default().fg(theme.dim)));
     };
-    let (text, color) = match &info.status {
-        UpdateStatus::UpdateAvailable => (
-            info.transition()
-                .map(|t| compact_transition(&t))
-                .unwrap_or_else(|| "UPDATE".to_string()),
-            theme.warn,
-        ),
-        UpdateStatus::UpToDate => (
-            info.latest_label()
-                .map(|v| format!("up to date ({v})"))
-                .unwrap_or_else(|| "up to date".to_string()),
-            theme.ok,
-        ),
-        UpdateStatus::Checking => ("checking…".to_string(), theme.dim),
-        UpdateStatus::LocalOnly => ("local build".to_string(), theme.dim),
-        UpdateStatus::Error(_) => ("error".to_string(), theme.err),
+    let (text, color) = if stale {
+        let age = info
+            .checked_at
+            .map(crate::util::format_relative)
+            .unwrap_or_else(|| "unknown age".to_string());
+        (format!("stale · {age}"), theme.dim)
+    } else {
+        match &info.status {
+            UpdateStatus::UpdateAvailable => (
+                info.transition()
+                    .map(|t| compact_transition(&t))
+                    .unwrap_or_else(|| "UPDATE".to_string()),
+                theme.warn,
+            ),
+            UpdateStatus::UpToDate => (
+                info.latest_label()
+                    .map(|v| format!("up to date ({v})"))
+                    .unwrap_or_else(|| "up to date".to_string()),
+                theme.ok,
+            ),
+            UpdateStatus::Checking => ("checking…".to_string(), theme.dim),
+            UpdateStatus::LocalOnly => ("local build".to_string(), theme.dim),
+            UpdateStatus::Error(_) => ("error".to_string(), theme.err),
+        }
     };
     Line::from(Span::styled(
         truncate_ellipsis(&text, width),

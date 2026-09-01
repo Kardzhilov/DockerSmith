@@ -194,6 +194,7 @@ impl DockerClient {
                 latest_version: None,
                 latest_date: None,
                 local_id: Some(local_id),
+                remote_digest: None,
                 checked_at: Some(chrono::Utc::now()),
             };
         }
@@ -201,7 +202,12 @@ impl DockerClient {
         // Determine status by comparing the running image's manifest digest against
         // the registry's current digest (daemon distribution-inspect: robust across
         // image stores, multi-arch, and private registries via daemon credentials).
-        let status = match self.docker.inspect_registry_image(registry_ref, None).await {
+        let credentials = crate::registry::docker_credentials(registry_ref);
+        let (status, remote_digest) = match self
+            .docker
+            .inspect_registry_image(registry_ref, credentials)
+            .await
+        {
             Ok(remote) => match remote.descriptor.digest.filter(|d| !d.is_empty()) {
                 Some(remote_digest) => {
                     let up_to_date = repo_digests.iter().any(|rd| {
@@ -209,27 +215,43 @@ impl DockerClient {
                             .map(|(_, d)| d == remote_digest)
                             .unwrap_or(false)
                     });
-                    if up_to_date {
+                    let status = if up_to_date {
                         UpdateStatus::UpToDate
                     } else {
                         UpdateStatus::UpdateAvailable
-                    }
+                    };
+                    (status, Some(remote_digest))
                 }
-                None => UpdateStatus::Error("registry returned no digest".to_string()),
+                None => (
+                    UpdateStatus::Error("registry returned no digest".to_string()),
+                    None,
+                ),
             },
             // A not-found / unauthorized manifest means the image isn't pullable
             // from a registry (e.g. locally built), not a real error to alarm about.
-            Err(e) if is_not_in_registry(&e.to_string()) => UpdateStatus::LocalOnly,
-            Err(e) => UpdateStatus::Error(format!("{e}")),
+            Err(e) if is_not_in_registry(&e.to_string()) => (UpdateStatus::LocalOnly, None),
+            Err(e) => (UpdateStatus::Error(format!("{e}")), None),
         };
 
-        // Best-effort enrichment: the latest image's version label and build date,
-        // read from the registry config blob (a few KB, no layers).
-        let (latest_version, latest_date) =
-            match crate::registry::fetch_remote_meta(registry_ref).await {
+        // Best-effort enrichment is only needed when the remote digest differs.
+        // For a match, the local metadata already describes that same image.
+        let (latest_version, latest_date) = if status == UpdateStatus::UpdateAvailable {
+            let platform = self.docker.info().await.ok().and_then(|info| {
+                Some(crate::registry::RegistryPlatform {
+                    os: info.os_type?,
+                    architecture: info.architecture?,
+                    variant: None,
+                })
+            });
+            match crate::registry::fetch_remote_meta(registry_ref, platform.as_ref()).await {
                 Ok(meta) => (meta.version, meta.created),
                 Err(_) => (None, None),
-            };
+            }
+        } else if status == UpdateStatus::UpToDate {
+            (current_version.clone(), current_date.clone())
+        } else {
+            (None, None)
+        };
 
         UpdateInfo {
             status,
@@ -239,6 +261,7 @@ impl DockerClient {
             latest_date,
             changelog_repo,
             local_id: Some(local_id),
+            remote_digest,
             checked_at: Some(chrono::Utc::now()),
         }
     }
@@ -372,11 +395,14 @@ impl DockerClient {
         mut on_progress: F,
     ) -> Result<()> {
         let (from_image, tag) = split_ref_for_pull(image);
-        let options = bollard::query_parameters::CreateImageOptionsBuilder::default()
-            .from_image(&from_image)
-            .tag(&tag)
-            .build();
-        let mut stream = self.docker.create_image(Some(options), None, None);
+        let mut builder =
+            bollard::query_parameters::CreateImageOptionsBuilder::default().from_image(&from_image);
+        if let Some(tag) = tag.as_deref() {
+            builder = builder.tag(tag);
+        }
+        let options = builder.build();
+        let credentials = crate::registry::docker_credentials(image);
+        let mut stream = self.docker.create_image(Some(options), None, credentials);
         while let Some(item) = stream.next().await {
             let info = item?;
             if let Some(status) = info.status {
@@ -458,9 +484,33 @@ impl DockerClient {
         let host_config = inspect.host_config.clone();
         let networks = inspect.network_settings.and_then(|n| n.networks);
 
+        if config.labels.as_ref().is_some_and(|labels| {
+            labels
+                .keys()
+                .any(|key| key.starts_with("com.docker.compose."))
+        }) {
+            report(Log(
+                "compose-managed container: a later `docker compose up` may recreate it"
+                    .to_string(),
+            ));
+        }
+
+        // Resolve a moving tag once and pull/recreate from that immutable digest.
+        let pull_reference = match self
+            .docker
+            .inspect_registry_image(image, crate::registry::docker_credentials(image))
+            .await
+            .ok()
+            .and_then(|remote| remote.descriptor.digest)
+            .filter(|digest| !digest.is_empty())
+        {
+            Some(digest) => pin_reference(image, &digest),
+            None => image.to_string(),
+        };
+
         // 2. Pull the new image (streaming detail lines).
         report(Stage(St::Pull, SS::Start));
-        if let Err(e) = self.pull_image(image, |l| report(Log(l))).await {
+        if let Err(e) = self.pull_image(&pull_reference, |l| report(Log(l))).await {
             fail!(report, St::Pull, format!("pull failed: {e:#}"));
         }
         report(Stage(St::Pull, SS::Done));
@@ -471,7 +521,7 @@ impl DockerClient {
                 Ok(b) => b,
                 Err(e) => fail!(report, St::Create, format!("building create spec: {e}")),
             };
-        body.image = Some(image.to_string());
+        body.image = Some(pull_reference);
         body.host_config = host_config;
         if let Some(nets) = networks {
             body.networking_config = Some(bollard::models::NetworkingConfig {
@@ -489,7 +539,13 @@ impl DockerClient {
 
         // 4. Rename old container aside (point of no return once done).
         report(Stage(St::Rename, SS::Start));
-        let backup = format!("{name}_dockersmith_old");
+        let backup_suffix: String = id
+            .strip_prefix("sha256:")
+            .unwrap_or(id)
+            .chars()
+            .take(12)
+            .collect();
+        let backup = format!("{name}_dockersmith_old_{backup_suffix}");
         if let Err(e) = self
             .docker
             .rename_container(
@@ -805,14 +861,29 @@ fn compute_stats(s: &bollard::models::ContainerStatsResponse) -> ContainerStats 
 }
 
 /// Split an image reference into `(from_image, tag)` for the pull API.
-fn split_ref_for_pull(image: &str) -> (String, String) {
+fn split_ref_for_pull(image: &str) -> (String, Option<String>) {
+    if image.contains('@') {
+        return (image.to_string(), None);
+    }
     // Only split on a colon in the final path segment (avoid registry:port).
     if let Some((repo, tag)) = image.rsplit_once(':') {
         if !tag.contains('/') {
-            return (repo.to_string(), tag.to_string());
+            return (repo.to_string(), Some(tag.to_string()));
         }
     }
-    (image.to_string(), "latest".to_string())
+    (image.to_string(), Some("latest".to_string()))
+}
+
+fn pin_reference(image: &str, digest: &str) -> String {
+    let repository = image.split_once('@').map(|(repo, _)| repo).unwrap_or(image);
+    let last_slash = repository.rfind('/');
+    let tag_colon = repository
+        .rfind(':')
+        .filter(|colon| last_slash.map_or(true, |slash| *colon > slash));
+    let repository = tag_colon
+        .map(|colon| &repository[..colon])
+        .unwrap_or(repository);
+    format!("{repository}@{digest}")
 }
 
 /// Whether a registry error means "this image isn't in a registry" (locally
@@ -823,8 +894,6 @@ fn is_not_in_registry(err: &str) -> bool {
         || e.contains("not found")
         || e.contains("no such")
         || e.contains("manifest unknown")
-        || e.contains("401")
-        || e.contains("unauthorized")
 }
 
 /// Whether a string is a bare image id rather than a `repo:tag` reference.
@@ -835,7 +904,7 @@ fn looks_like_image_id(s: &str) -> bool {
     if let Some(hex) = s.strip_prefix("sha256:") {
         return hex.len() >= 12 && hex.chars().all(|c| c.is_ascii_hexdigit());
     }
-    s.len() >= 12 && s.chars().all(|c| c.is_ascii_hexdigit())
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Compute [`DiskUsage`] from a bollard `df` response, matching `docker system df`.
@@ -911,4 +980,31 @@ fn compute_disk_usage(df: &bollard::models::SystemDataUsageResponse) -> DiskUsag
     }
 
     u
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_pull_does_not_turn_digest_into_a_tag() {
+        assert_eq!(
+            split_ref_for_pull("example/app@sha256:abc"),
+            ("example/app@sha256:abc".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn pin_reference_preserves_registry_ports_and_removes_tags() {
+        assert_eq!(
+            pin_reference("registry.test:5000/team/app:latest", "sha256:abc"),
+            "registry.test:5000/team/app@sha256:abc"
+        );
+    }
+
+    #[test]
+    fn hexadecimal_repository_name_is_not_an_image_id() {
+        assert!(!looks_like_image_id("abcdef123456"));
+        assert!(looks_like_image_id(&"a".repeat(64)));
+    }
 }
