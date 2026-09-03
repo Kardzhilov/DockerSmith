@@ -11,8 +11,8 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
-    App, ClickRegion, ClickTarget, ConfirmAction, ContainerRow, Overlay, SortKey, StepStatus, Tab,
-    UiAction,
+    App, ClickRegion, ClickTarget, ConfirmAction, ContainerRow, Overlay, SortKey, StatusSeverity,
+    StepStatus, Tab, UiAction,
 };
 use crate::docker::model::{UpdateInfo, UpdateStatus};
 use crate::util::format_bytes;
@@ -58,7 +58,7 @@ pub fn draw(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     match app.tab() {
         Tab::Images => draw_images(f, app, chunks[1], regions, base),
         Tab::Containers => draw_containers(f, app, chunks[1], regions, base),
-        Tab::Space => draw_space(f, app, chunks[1]),
+        Tab::Space => draw_space(f, app, chunks[1], regions, base),
     }
     draw_footer(f, app, chunks[2], regions, base);
 
@@ -72,9 +72,9 @@ pub fn draw(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
         Overlay::PruneProgress => draw_prune_progress(f, app, regions),
         Overlay::Confirm(action) => draw_confirm(f, app, action, regions),
         Overlay::Input => draw_input(f, app, regions),
-        Overlay::Logs | Overlay::Changelog | Overlay::ContainerInfo | Overlay::HostPicker => {
-            draw_scroll_overlay(f, app, regions)
-        }
+        Overlay::HostPicker => draw_host_picker(f, app, regions),
+        Overlay::Logs => draw_logs(f, app, regions),
+        Overlay::Changelog | Overlay::ContainerInfo => draw_scroll_overlay(f, app, regions),
     }
 
     let bounds = f.area();
@@ -106,7 +106,7 @@ fn draw_tabs(
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.border))
                 .title(Span::styled(
-                    block_title,
+                    block_title.clone(),
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
@@ -121,6 +121,13 @@ fn draw_tabs(
     f.render_widget(tabs, area);
 
     if interactive {
+        push_region(
+            regions,
+            area.x + 1,
+            area.y,
+            block_title.width() as u16,
+            ClickTarget::Action(UiAction::NextHost),
+        );
         // Titles render inside the border as ` Title ` separated by ` | `.
         let mut x = area.x + 1;
         let y = area.y + 1;
@@ -156,20 +163,24 @@ fn draw_images(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
             let deferred = reference.as_ref().and_then(|r| app.deferred_days_left(r));
             let style = row_style(theme, i == app.selected());
             let update = match deferred {
-                Some(days) => deferred_cell(theme, days, w(5)),
+                Some(days) => deferred_cell(theme, days, w(5), app.ascii()),
                 None => update_cell(
                     theme,
                     info.as_ref(),
                     info.as_ref().is_some_and(|i| app.update_is_stale(i)),
                     w(5),
+                    app.ascii(),
                 ),
             };
             Row::new(vec![
-                Cell::from(truncate_ellipsis(&img.short_name(), w(0))),
+                Cell::from(truncate_ellipsis(&img.short_name(), w(0), app.ascii())),
                 Cell::from(Span::styled(
                     truncate_ellipsis(
-                        &img.version.clone().unwrap_or_else(|| "—".to_string()),
+                        &img.version
+                            .clone()
+                            .unwrap_or_else(|| glyph(app, "—", "-").to_string()),
                         w(1),
+                        app.ascii(),
                     ),
                     Style::default().fg(theme.fg),
                 )),
@@ -178,7 +189,7 @@ fn draw_images(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
                     Style::default().fg(theme.dim),
                 )),
                 Cell::from(Span::styled(
-                    truncate_ellipsis(&img.source_short(), w(3)),
+                    truncate_ellipsis(&img.source_short(), w(3), app.ascii()),
                     Style::default().fg(theme.secondary),
                 )),
                 Cell::from(format_bytes(img.size)),
@@ -189,16 +200,17 @@ fn draw_images(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
         .collect();
 
     let count = app.visible_images().len();
-    let table = Table::new(rows, cols).header(header).block(list_block(
-        theme,
-        &list_title(app, "Images", count, app.total_images()),
-    ));
+    let title = list_title(app, "Images", count, app.total_images());
+    let table = Table::new(rows, cols)
+        .header(header)
+        .block(list_block(theme, &title));
     let offset = list_offset(app, count, area);
     let mut ts = TableState::default().with_offset(offset);
     f.render_stateful_widget(table, area, &mut ts);
-    draw_list_scrollbar(f, area, count, offset);
+    draw_list_scrollbar(f, area, count, offset, regions, base);
     record_rows(regions, area, count, offset, base);
     record_header(regions, area, &cols, Tab::Images, base);
+    record_filter(regions, area, &title, base);
 }
 
 fn draw_containers(
@@ -235,7 +247,11 @@ fn draw_containers(
                 else {
                     unreachable!()
                 };
-                let marker = if collapsed { "▸" } else { "▾" };
+                let marker = if collapsed {
+                    glyph(app, "▸", ">")
+                } else {
+                    glyph(app, "▾", "v")
+                };
                 return Row::new(vec![
                     Cell::from(format!("{marker} {name} ({count})")),
                     Cell::from("Compose project"),
@@ -265,7 +281,10 @@ fn draw_containers(
                     format!("{:.1}", s.cpu_percent),
                     format!("{} ({:.0}%)", format_bytes(s.mem_usage), s.mem_percent()),
                 ),
-                None => ("—".to_string(), "—".to_string()),
+                None => {
+                    let dash = glyph(app, "—", "-").to_string();
+                    (dash.clone(), dash)
+                }
             };
             let state_style = if c.is_running() {
                 Style::default().fg(theme.ok)
@@ -278,19 +297,20 @@ fn draw_containers(
                 c.status.clone()
             };
             let update = match deferred {
-                Some(days) => deferred_cell(theme, days, w(5)),
+                Some(days) => deferred_cell(theme, days, w(5), app.ascii()),
                 None => update_cell(
                     theme,
                     info.as_ref(),
                     info.as_ref().is_some_and(|i| app.update_is_stale(i)),
                     w(5),
+                    app.ascii(),
                 ),
             };
             Row::new(vec![
-                Cell::from(truncate_ellipsis(&display_name, w(0))),
-                Cell::from(truncate_ellipsis(&c.image, w(1))),
+                Cell::from(truncate_ellipsis(&display_name, w(0), app.ascii())),
+                Cell::from(truncate_ellipsis(&c.image, w(1), app.ascii())),
                 Cell::from(Span::styled(
-                    truncate_ellipsis(&state_text, w(2)),
+                    truncate_ellipsis(&state_text, w(2), app.ascii()),
                     state_style,
                 )),
                 Cell::from(cpu),
@@ -301,22 +321,23 @@ fn draw_containers(
         })
         .collect();
 
-    let table = Table::new(rows, cols).header(header).block(list_block(
-        theme,
-        &list_title(
-            app,
-            "Containers",
-            app.visible_containers().len(),
-            app.total_containers(),
-        ),
-    ));
+    let title = list_title(
+        app,
+        "Containers",
+        app.visible_containers().len(),
+        app.total_containers(),
+    );
+    let table = Table::new(rows, cols)
+        .header(header)
+        .block(list_block(theme, &title));
     let count = app.visible_container_rows().len();
     let offset = list_offset(app, count, area);
     let mut ts = TableState::default().with_offset(offset);
     f.render_stateful_widget(table, area, &mut ts);
-    draw_list_scrollbar(f, area, count, offset);
+    draw_list_scrollbar(f, area, count, offset, regions, base);
     record_rows(regions, area, count, offset, base);
     record_header(regions, area, &cols, Tab::Containers, base);
+    record_filter(regions, area, &title, base);
 }
 
 /// Build a table header row whose active sort column shows a direction arrow.
@@ -333,7 +354,11 @@ fn sort_header(app: &App, tab: Tab) -> Row<'static> {
         .iter()
         .map(|(label, k)| {
             if *k == key {
-                let arrow = if desc { "↓" } else { "↑" };
+                let arrow = if desc {
+                    glyph(app, "↓", "v")
+                } else {
+                    glyph(app, "↑", "^")
+                };
                 Cell::from(Span::styled(format!("{label} {arrow}"), active))
             } else {
                 Cell::from(Span::styled(label.to_string(), style))
@@ -421,7 +446,14 @@ fn list_offset(app: &App, count: usize, area: Rect) -> usize {
 }
 
 /// Draw a vertical scrollbar on the block's right border when the list overflows.
-fn draw_list_scrollbar(f: &mut Frame, area: Rect, count: usize, offset: usize) {
+fn draw_list_scrollbar(
+    f: &mut Frame,
+    area: Rect,
+    count: usize,
+    offset: usize,
+    regions: &mut Vec<ClickRegion>,
+    interactive: bool,
+) {
     let visible = list_visible_rows(area);
     if count <= visible {
         return;
@@ -437,9 +469,58 @@ fn draw_list_scrollbar(f: &mut Frame, area: Rect, count: usize, offset: usize) {
         .begin_symbol(None)
         .end_symbol(None);
     f.render_stateful_widget(bar, track, &mut state);
+    if interactive {
+        let track_height = track.height.max(1) as usize;
+        for row in 0..track_height {
+            let position = if track_height == 1 {
+                0
+            } else {
+                row * count.saturating_sub(1) / (track_height - 1)
+            };
+            push_region(
+                regions,
+                area.right().saturating_sub(1),
+                track.y + row as u16,
+                1,
+                ClickTarget::ListScroll(position),
+            );
+        }
+    }
 }
 
-fn draw_space(f: &mut Frame, app: &App, area: Rect) {
+fn record_filter(regions: &mut Vec<ClickRegion>, area: Rect, title: &str, interactive: bool) {
+    if !interactive {
+        return;
+    }
+    if let Some(byte) = title.find('/') {
+        let x = area.x + 1 + title[..byte].width() as u16;
+        push_region(
+            regions,
+            x,
+            area.y,
+            title[byte..].width() as u16,
+            ClickTarget::Action(UiAction::Filter),
+        );
+    }
+    if let Some(byte) = title.find("[x]") {
+        let x = area.x + 1 + title[..byte].width() as u16;
+        push_region(
+            regions,
+            x,
+            area.y,
+            3,
+            ClickTarget::Action(UiAction::ClearFilter),
+        );
+    }
+}
+
+fn draw_space(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    regions: &mut Vec<ClickRegion>,
+    interactive: bool,
+) {
     let theme = app.theme();
     let block = list_block(theme, " Disk usage (docker system df) ");
     f.render_widget(block, area);
@@ -453,7 +534,8 @@ fn draw_space(f: &mut Frame, app: &App, area: Rect) {
 
     let Some(u) = app.usage() else {
         f.render_widget(
-            Paragraph::new("Loading…").style(Style::default().fg(theme.dim)),
+            Paragraph::new(glyph(app, "Loading…", "Loading..."))
+                .style(Style::default().fg(theme.dim)),
             inner,
         );
         return;
@@ -521,9 +603,12 @@ fn draw_space(f: &mut Frame, app: &App, area: Rect) {
             let filled = (ratio * bar_width as f64).round() as usize;
             let filled = filled.min(bar_width);
             let bar = Line::from(vec![
-                Span::styled("█".repeat(filled), Style::default().fg(theme.warn)),
                 Span::styled(
-                    "░".repeat(bar_width - filled),
+                    glyph(app, "█", "#").repeat(filled),
+                    Style::default().fg(theme.warn),
+                ),
+                Span::styled(
+                    glyph(app, "░", "-").repeat(bar_width - filled),
                     Style::default().fg(theme.dim),
                 ),
                 Span::styled(
@@ -561,6 +646,24 @@ fn draw_space(f: &mut Frame, app: &App, area: Rect) {
     .column_spacing(2);
     f.render_widget(table, split[0]);
 
+    if interactive {
+        let actions = [
+            UiAction::PruneImages(true),
+            UiAction::PruneContainers,
+            UiAction::PruneVolumes,
+            UiAction::PruneBuildCache,
+        ];
+        for (index, action) in actions.into_iter().enumerate() {
+            push_region(
+                regions,
+                split[0].x,
+                split[0].y + 1 + index as u16,
+                split[0].width,
+                ClickTarget::Action(action),
+            );
+        }
+    }
+
     let summary = Paragraph::new(Line::from(vec![
         Span::styled("TOTAL RECLAIMABLE: ", Style::default().fg(theme.secondary)),
         Span::styled(
@@ -572,6 +675,15 @@ fn draw_space(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(" to prune", Style::default().fg(theme.dim)),
     ]));
     f.render_widget(summary, split[1]);
+    if interactive {
+        push_region(
+            regions,
+            split[1].x,
+            split[1].y,
+            split[1].width,
+            ClickTarget::Action(UiAction::OpenPrune),
+        );
+    }
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegion>, base: bool) {
@@ -582,7 +694,18 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
         .split(area);
 
     // Status line, with a persistent select-mode badge.
-    let mut status_spans = vec![Span::styled(" ● ", Style::default().fg(theme.ok))];
+    let (status_label, status_color) = match app.status_severity() {
+        StatusSeverity::Info => ("INFO", theme.accent),
+        StatusSeverity::Success => ("OK", theme.ok),
+        StatusSeverity::Warning => ("WARN", theme.warn),
+        StatusSeverity::Error => ("ERROR", theme.err),
+    };
+    let mut status_spans = vec![Span::styled(
+        format!(" {status_label} "),
+        Style::default()
+            .fg(status_color)
+            .add_modifier(Modifier::BOLD),
+    )];
     if app.select_mode() {
         status_spans.push(Span::styled(
             "[SELECT] ",
@@ -590,10 +713,19 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
         ));
     }
     status_spans.push(Span::styled(
-        app.status_message().to_string(),
-        Style::default().fg(theme.fg),
+        ascii_text(app.status_message(), app.ascii()),
+        Style::default().fg(status_color),
     ));
     f.render_widget(Paragraph::new(Line::from(status_spans)), chunks[0]);
+    if base {
+        push_region(
+            regions,
+            chunks[0].x,
+            chunks[0].y,
+            chunks[0].width,
+            ClickTarget::Action(UiAction::DismissStatus),
+        );
+    }
 
     // Leading (tab-specific) shortcuts, plus a pinned tail that is always shown.
     let mut head: Vec<(&str, UiAction)> = vec![
@@ -601,7 +733,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
         (": palette", UiAction::OpenPalette),
         ("u check", UiAction::CheckSelected),
         ("U all", UiAction::CheckAll),
-        ("⏎ details", UiAction::Details),
+        (glyph(app, "⏎ details", "Enter details"), UiAction::Details),
     ];
     match app.tab() {
         Tab::Containers => head.extend([
@@ -645,7 +777,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
         ("? help", UiAction::Help),
     ]);
 
-    let sep = " · ";
+    let sep = glyph(app, " · ", " | ");
     let sep_w = sep.width() as u16;
     let seg_w = |s: &str| s.width() as u16;
     let tail_w: u16 = tail.iter().map(|(l, _)| sep_w + seg_w(l)).sum();
@@ -668,7 +800,19 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
             spans.push(Span::styled(sep, Style::default().fg(theme.border)));
             x += sep_w;
         }
-        spans.push(Span::styled(*label, Style::default().fg(theme.dim)));
+        let (key, description) = label.split_once(' ').unwrap_or((label, ""));
+        spans.push(Span::styled(
+            key,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if !description.is_empty() {
+            spans.push(Span::styled(
+                format!(" {description}"),
+                Style::default().fg(theme.dim),
+            ));
+        }
         if base {
             push_region(regions, x, y, seg_w(label), ClickTarget::Action(*action));
         }
@@ -678,7 +822,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
     if truncated {
         spans.push(Span::styled(sep, Style::default().fg(theme.border)));
         x += sep_w;
-        spans.push(Span::styled("…", Style::default().fg(theme.dim)));
+        spans.push(Span::styled(
+            glyph(app, "…", ">"),
+            Style::default().fg(theme.dim),
+        ));
+        if base {
+            push_region(regions, x, y, 1, ClickTarget::Action(UiAction::OpenPalette));
+        }
         x += 1;
     }
 
@@ -688,7 +838,19 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
         }
         spans.push(Span::styled(sep, Style::default().fg(theme.border)));
         x += sep_w;
-        spans.push(Span::styled(*label, Style::default().fg(theme.dim)));
+        let (key, description) = label.split_once(' ').unwrap_or((label, ""));
+        spans.push(Span::styled(
+            key,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if !description.is_empty() {
+            spans.push(Span::styled(
+                format!(" {description}"),
+                Style::default().fg(theme.dim),
+            ));
+        }
         if base {
             push_region(regions, x, y, seg_w(label), ClickTarget::Action(*action));
         }
@@ -701,28 +863,53 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
 
 fn draw_help(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     let theme = app.theme();
-    let lines = help_lines(theme);
+    let lines = help_lines(theme, app.ascii());
     let area = centered_rect_lines(80, lines.len() as u16 + 2, f.area());
     f.render_widget(Clear, area);
     push_overlay_backdrop(regions, area);
-    render_scroll_box(f, app, area, "Help", &lines);
+    render_scroll_box(f, app, area, "Help", &lines, regions);
 }
 
 /// The help overlay's content lines (kept in sync with the key bindings).
-fn help_lines(theme: &crate::theme::Theme) -> Vec<Line<'static>> {
+fn help_lines(theme: &crate::theme::Theme, ascii: bool) -> Vec<Line<'static>> {
     let head = Style::default()
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
     vec![
-        Line::from(Span::styled("DockerSmith — keys", head)),
+        Line::from(Span::styled(
+            if ascii {
+                "DockerSmith - keys"
+            } else {
+                "DockerSmith — keys"
+            },
+            head,
+        )),
         Line::from(""),
-        Line::from("  ⇥ / 1-3        switch tab (Images · Containers · Space)"),
-        Line::from("  ↑↓ / j k       move selection"),
+        Line::from(Span::styled("Mouse", head)),
+        Line::from("  click row        select; click again for details"),
+        Line::from("  click header     sort; click again to reverse"),
+        Line::from("  wheel / drag     navigate lists and scroll views"),
+        Line::from("  click outside    close a non-destructive overlay"),
+        Line::from(""),
+        Line::from(if ascii {
+            "  Tab / 1-3      switch tab (Images | Containers | Space)"
+        } else {
+            "  ⇥ / 1-3        switch tab (Images · Containers · Space)"
+        }),
+        Line::from(if ascii {
+            "  up/down / j k  move selection"
+        } else {
+            "  ↑↓ / j k       move selection"
+        }),
         Line::from("  g / G          jump to top / bottom"),
         Line::from("  r              refresh"),
         Line::from("  u / U          check update (selected / all)"),
         Line::from("  c              cancel running update checks"),
-        Line::from("  ⏎              update details (versions, dates, changelog)"),
+        Line::from(if ascii {
+            "  Enter          update details (versions, dates, changelog)"
+        } else {
+            "  ⏎              update details (versions, dates, changelog)"
+        }),
         Line::from("  a              pull image / apply container update"),
         Line::from("  s / R          start-stop / restart container"),
         Line::from("  P / K          pause-resume / kill container"),
@@ -752,7 +939,14 @@ fn help_lines(theme: &crate::theme::Theme) -> Vec<Line<'static>> {
 
 /// Render `lines` inside `area` with the shared overlay scroll state, clamping the
 /// offset to a full last page and showing a `[shown/total]` indicator when clipped.
-fn render_scroll_box(f: &mut Frame, app: &App, area: Rect, title: &str, lines: &[Line<'static>]) {
+fn render_scroll_box(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    title: &str,
+    lines: &[Line<'static>],
+    regions: &mut Vec<ClickRegion>,
+) {
     let theme = app.theme();
     let inner_width = area.width.saturating_sub(2).max(1) as usize;
     let mut visual_lines = Vec::new();
@@ -771,8 +965,9 @@ fn render_scroll_box(f: &mut Frame, app: &App, area: Rect, title: &str, lines: &
                     visual_lines.push(Line::from(std::mem::take(&mut row)));
                     row_width = 0;
                 }
-                chunk.push(character);
-                row_width += character_width;
+                let rendered = ascii_text(&character.to_string(), app.ascii());
+                chunk.push_str(&rendered);
+                row_width += rendered.width();
             }
             if !chunk.is_empty() {
                 row.push(Span::styled(chunk, span.style));
@@ -803,6 +998,37 @@ fn render_scroll_box(f: &mut Frame, app: &App, area: Rect, title: &str, lines: &
         .block(overlay_block(theme, &title))
         .wrap(Wrap { trim: false });
     f.render_widget(p, area);
+    if visual_lines.len() > visible {
+        let track = Rect {
+            x: area.right().saturating_sub(1),
+            y: area.y + 1,
+            width: 1,
+            height: area.height.saturating_sub(2),
+        };
+        let mut state = ScrollbarState::new(visual_lines.len()).position(start);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None),
+            track,
+            &mut state,
+        );
+        let track_height = track.height.max(1) as usize;
+        for row in 0..track_height {
+            let position = if track_height == 1 {
+                0
+            } else {
+                row * max_start / (track_height - 1)
+            };
+            push_region(
+                regions,
+                track.x,
+                track.y + row as u16,
+                1,
+                ClickTarget::OverlayScroll(position),
+            );
+        }
+    }
 }
 
 fn draw_prune_menu(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
@@ -861,6 +1087,14 @@ fn draw_prune_menu(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
 fn draw_palette(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     let theme = app.theme();
     let matches = app.palette_matches();
+    let area = centered_rect(60, 60, f.area());
+    let capacity = area.height.saturating_sub(4).max(1) as usize;
+    let start = app
+        .palette_index()
+        .saturating_add(1)
+        .saturating_sub(capacity)
+        .min(matches.len().saturating_sub(capacity));
+    let end = matches.len().min(start + capacity);
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(vec![
         Span::styled("› ", Style::default().fg(theme.accent)),
@@ -868,10 +1102,10 @@ fn draw_palette(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
             app.palette_query().to_string(),
             Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("▏", Style::default().fg(theme.accent)),
+        Span::styled(glyph(app, "▏", "|"), Style::default().fg(theme.accent)),
     ]));
     lines.push(Line::from(""));
-    for (i, (label, _)) in matches.iter().enumerate() {
+    for (i, (label, _)) in matches.iter().enumerate().take(end).skip(start) {
         let style = if i == app.palette_index() {
             Style::default()
                 .fg(theme.accent)
@@ -887,22 +1121,30 @@ fn draw_palette(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
             Style::default().fg(theme.dim),
         )));
     }
-    let area = centered_rect(60, 60, f.area());
     f.render_widget(Clear, area);
     push_overlay_backdrop(regions, area);
+    let title = if matches.is_empty() {
+        " Command palette ".to_string()
+    } else {
+        format!(
+            " Command palette  [{}/{}] ",
+            app.palette_index() + 1,
+            matches.len()
+        )
+    };
     f.render_widget(
-        Paragraph::new(lines).block(overlay_block(theme, " Command palette ")),
+        Paragraph::new(lines).block(overlay_block(theme, &title)),
         area,
     );
 
     // The list starts after the query line + blank line, inside the top border.
     let first_y = area.y + 1 + 2;
     let width = area.width.saturating_sub(2);
-    for i in 0..matches.len() {
+    for i in start..end {
         push_region(
             regions,
             area.x + 1,
-            first_y + i as u16,
+            first_y + (i - start) as u16,
             width,
             ClickTarget::Action(UiAction::PaletteItem(i)),
         );
@@ -1004,6 +1246,19 @@ fn draw_confirm(f: &mut Frame, app: &App, action: &ConfirmAction, regions: &mut 
 /// A single-line text-input overlay (e.g. pinning a changelog source).
 fn draw_input(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     let theme = app.theme();
+    let cursor_byte = app
+        .input_buffer()
+        .char_indices()
+        .nth(app.input_cursor())
+        .map(|(byte, _)| byte)
+        .unwrap_or(app.input_buffer().len());
+    let before = &app.input_buffer()[..cursor_byte];
+    let rest = &app.input_buffer()[cursor_byte..];
+    let mut rest_chars = rest.chars();
+    let cursor = rest_chars
+        .next()
+        .map_or_else(|| " ".to_string(), |character| character.to_string());
+    let after = rest_chars.as_str();
     let lines = vec![
         Line::from(Span::styled(
             app.input_prompt().to_string(),
@@ -1013,16 +1268,27 @@ fn draw_input(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
         Line::from(vec![
             Span::styled("› ", Style::default().fg(theme.accent)),
             Span::styled(
-                app.input_buffer().to_string(),
+                before.to_string(),
                 Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("▏", Style::default().fg(theme.accent)),
+            Span::styled(
+                cursor,
+                Style::default()
+                    .fg(theme.fg)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            ),
+            Span::styled(after.to_string(), Style::default().fg(theme.fg)),
         ]),
         Line::from(""),
-        Line::from(Span::styled(
-            "Enter = save · Esc = cancel · empty clears",
-            Style::default().fg(theme.dim),
-        )),
+        Line::from(vec![
+            Span::styled(
+                "[ Save ]",
+                Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("    "),
+            Span::styled("[ Cancel ]", Style::default().fg(theme.err)),
+            Span::styled("    empty clears", Style::default().fg(theme.dim)),
+        ]),
     ];
     let area = centered_rect_lines(60, lines.len() as u16 + 2, f.area());
     f.render_widget(Clear, area);
@@ -1031,6 +1297,58 @@ fn draw_input(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
         Paragraph::new(lines).block(overlay_block(theme, " Input ")),
         area,
     );
+    let button_y = area.y + 5;
+    push_region(
+        regions,
+        area.x + 1,
+        button_y,
+        8,
+        ClickTarget::Action(UiAction::CommitInput),
+    );
+    push_region(
+        regions,
+        area.x + 13,
+        button_y,
+        10,
+        ClickTarget::Action(UiAction::CancelInput),
+    );
+}
+
+fn draw_logs(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
+    let area = centered_rect(84, 80, f.area());
+    f.render_widget(Clear, area);
+    push_overlay_backdrop(regions, area);
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
+    let mut title = app.overlay_title().to_string();
+    if app.log_follow() {
+        title.push_str(" · following");
+    }
+    if !app.log_query().is_empty() {
+        title.push_str(&format!(" · /{}", app.log_query()));
+    }
+    render_scroll_box(f, app, chunks[0], &title, app.overlay_view(), regions);
+    let footer = " f follow · t timestamps · / search · Esc close ";
+    f.render_widget(
+        Paragraph::new(footer).style(Style::default().fg(app.theme().dim)),
+        chunks[1],
+    );
+    let actions = [
+        ("f follow", UiAction::ToggleLogFollow),
+        ("t timestamps", UiAction::ToggleLogTimestamps),
+        ("/ search", UiAction::SearchLogs),
+        ("Esc close", UiAction::CloseOverlay),
+    ];
+    for (label, action) in actions {
+        if let Some(byte) = footer.find(label) {
+            push_region(
+                regions,
+                chunks[1].x + footer[..byte].width() as u16,
+                chunks[1].y,
+                label.width() as u16,
+                ClickTarget::Action(action),
+            );
+        }
+    }
 }
 
 fn draw_scroll_overlay(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
@@ -1042,7 +1360,28 @@ fn draw_scroll_overlay(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
     } else {
         app.overlay_title().to_string()
     };
-    render_scroll_box(f, app, area, &title, app.overlay_view());
+    render_scroll_box(f, app, area, &title, app.overlay_view(), regions);
+}
+
+fn draw_host_picker(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
+    let area = centered_rect(84, 80, f.area());
+    f.render_widget(Clear, area);
+    push_overlay_backdrop(regions, area);
+    render_scroll_box(f, app, area, "Docker hosts", app.overlay_view(), regions);
+
+    let visible = area.height.saturating_sub(2) as usize;
+    let start = app
+        .overlay_scroll()
+        .min(app.host_count().saturating_sub(visible));
+    for index in start..app.host_count().min(start + visible) {
+        push_region(
+            regions,
+            area.x + 1,
+            area.y + 1 + (index - start) as u16,
+            area.width.saturating_sub(3),
+            ClickTarget::Host(index),
+        );
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -1084,6 +1423,7 @@ fn update_cell(
     info: Option<&UpdateInfo>,
     stale: bool,
     width: usize,
+    ascii: bool,
 ) -> Line<'static> {
     let Some(info) = info else {
         return Line::from(Span::styled("-", Style::default().fg(theme.dim)));
@@ -1115,15 +1455,20 @@ fn update_cell(
         }
     };
     Line::from(Span::styled(
-        truncate_ellipsis(&text, width),
+        truncate_ellipsis(&ascii_text(&text, ascii), width, ascii),
         Style::default().fg(color),
     ))
 }
 
 /// A "deferred (Nd)" badge shown in place of the update column for a deferral.
-fn deferred_cell(theme: &crate::theme::Theme, days: i64, width: usize) -> Line<'static> {
+fn deferred_cell(
+    theme: &crate::theme::Theme,
+    days: i64,
+    width: usize,
+    ascii: bool,
+) -> Line<'static> {
     Line::from(Span::styled(
-        truncate_ellipsis(&format!("deferred ({days}d)"), width),
+        truncate_ellipsis(&format!("deferred ({days}d)"), width, ascii),
         Style::default()
             .fg(theme.dim)
             .add_modifier(Modifier::ITALIC),
@@ -1131,7 +1476,7 @@ fn deferred_cell(theme: &crate::theme::Theme, days: i64, width: usize) -> Line<'
 }
 
 /// Truncate `s` to `width` display columns, adding an ellipsis when clipped.
-fn truncate_ellipsis(s: &str, width: usize) -> String {
+fn truncate_ellipsis(s: &str, width: usize, ascii: bool) -> String {
     if width == 0 {
         return String::new();
     }
@@ -1140,7 +1485,7 @@ fn truncate_ellipsis(s: &str, width: usize) -> String {
         return s.to_string();
     }
     if width == 1 {
-        return "…".to_string();
+        return if ascii { "." } else { "…" }.to_string();
     }
     let mut used = 0;
     let mut out = String::new();
@@ -1152,8 +1497,31 @@ fn truncate_ellipsis(s: &str, width: usize) -> String {
         out.push(character);
         used += character_width;
     }
-    out.push('…');
+    out.push(if ascii { '.' } else { '…' });
     out
+}
+
+fn ascii_text(value: &str, ascii: bool) -> String {
+    if !ascii {
+        return value.to_string();
+    }
+    value
+        .replace('—', "-")
+        .replace('…', "...")
+        .replace('→', "->")
+        .replace('✔', "[x]")
+        .replace('✖', "[!]")
+        .replace('⚠', "!")
+        .replace('○', "[ ]")
+        .replace('◐', "[~]")
+        .replace('▸', ">")
+        .replace('▾', "v")
+        .replace('▏', "|")
+        .replace('↑', "^")
+        .replace('↓', "v")
+        .replace('█', "#")
+        .replace('░', "-")
+        .replace('·', "|")
 }
 
 /// A list block title, showing the filter and filtered/total counts when active.
@@ -1161,8 +1529,12 @@ fn list_title(app: &App, name: &str, shown: usize, total: usize) -> String {
     if app.filter().is_empty() {
         format!(" {name} ({total}) ")
     } else {
-        let cursor = if app.filter_active() { "▏" } else { "" };
-        format!(" {name} ({shown}/{total}) · /{}{cursor} ", app.filter())
+        let cursor = if app.filter_active() {
+            glyph(app, "▏", "|")
+        } else {
+            ""
+        };
+        format!(" {name} ({shown}/{total}) · /{}{cursor} [x] ", app.filter())
     }
 }
 
@@ -1221,7 +1593,7 @@ fn draw_update_details(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
     };
     let label = |s: &str| Span::styled(format!("{s:<10}"), Style::default().fg(theme.secondary));
     let val = |s: String, c: ratatui::style::Color| Span::styled(s, Style::default().fg(c));
-    let dash = "—".to_string();
+    let dash = glyph(app, "—", "-").to_string();
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::styled(
@@ -1392,6 +1764,15 @@ fn draw_update_details(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
             ClickTarget::Action(UiAction::Changelog),
         );
     }
+    if let Some(x) = col_of("e source") {
+        push_region(
+            regions,
+            x,
+            footer_row,
+            8,
+            ClickTarget::Action(UiAction::EditChangelogSource),
+        );
+    }
     if let Some(x) = col_of("Esc close") {
         push_region(
             regions,
@@ -1424,7 +1805,7 @@ fn draw_apply_progress(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
 
     // Checklist of stages.
     for (stage, status) in &a.steps {
-        let (icon, color) = step_icon(theme, *status);
+        let (icon, color) = step_icon(theme, *status, app.ascii());
         let label_color = if *status == StepStatus::Pending {
             theme.dim
         } else {
@@ -1436,7 +1817,7 @@ fn draw_apply_progress(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
         ]));
     }
     if let Some(rb) = a.rollback {
-        let (icon, _) = step_icon(theme, rb);
+        let (icon, _) = step_icon(theme, rb, app.ascii());
         lines.push(Line::from(vec![
             Span::styled(format!("  {icon}  "), Style::default().fg(theme.warn)),
             Span::styled(
@@ -1480,25 +1861,47 @@ fn draw_apply_progress(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
     }
 
     let footer = if !a.finished {
-        Span::styled("working…".to_string(), Style::default().fg(theme.accent))
+        Span::styled(
+            glyph(app, "working…   [ Cancel ]", "working...   [ Cancel ]").to_string(),
+            Style::default().fg(theme.accent),
+        )
     } else if a.success {
         Span::styled(
-            "✔ update complete — press Esc to close".to_string(),
+            glyph(
+                app,
+                "✔ update complete   [ Close ]",
+                "[x] update complete   [ Close ]",
+            )
+            .to_string(),
             Style::default().fg(theme.ok),
         )
     } else {
         Span::styled(
-            "✖ update failed — previous container restored — press Esc to close".to_string(),
+            glyph(
+                app,
+                "✖ update failed — previous container restored   [ Close ]",
+                "[!] update failed - previous container restored   [ Close ]",
+            )
+            .to_string(),
             Style::default().fg(theme.err),
         )
     };
     lines.push(Line::from(footer));
+
+    let footer_y = area.y + 1 + lines.len().saturating_sub(1) as u16;
 
     f.render_widget(
         Paragraph::new(lines)
             .block(overlay_block(theme, " Applying update "))
             .wrap(Wrap { trim: false }),
         area,
+    );
+    push_region(
+        regions,
+        area.x + 1,
+        footer_y,
+        area.width.saturating_sub(2),
+        ClickTarget::Action(UiAction::CancelOperation),
     );
 }
 
@@ -1521,7 +1924,7 @@ fn draw_prune_progress(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
     lines.push(Line::from(""));
 
     for step in &p.steps {
-        let (icon, color) = step_icon(theme, step.status);
+        let (icon, color) = step_icon(theme, step.status, app.ascii());
         let label_color = if step.status == StepStatus::Pending {
             theme.dim
         } else {
@@ -1560,8 +1963,8 @@ fn draw_prune_progress(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
         Span::styled(
             format!(
                 "  [{}{}]",
-                "█".repeat(filled),
-                "░".repeat(bar_width - filled)
+                glyph(app, "█", "#").repeat(filled),
+                glyph(app, "░", "-").repeat(bar_width - filled)
             ),
             Style::default().fg(theme.accent),
         ),
@@ -1573,26 +1976,37 @@ fn draw_prune_progress(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
     lines.push(Line::from(""));
 
     let footer = if !p.finished {
-        Span::styled("working…".to_string(), Style::default().fg(theme.accent))
+        Span::styled(
+            glyph(app, "working…   [ Cancel ]", "working...   [ Cancel ]").to_string(),
+            Style::default().fg(theme.accent),
+        )
     } else if p.failures == 0 {
         Span::styled(
-            format!(
-                "✔ prune complete — freed {} — press Esc to close",
-                format_bytes(p.total_freed)
+            ascii_text(
+                &format!(
+                    "✔ prune complete — freed {}   [ Close ]",
+                    format_bytes(p.total_freed)
+                ),
+                app.ascii(),
             ),
             Style::default().fg(theme.ok),
         )
     } else {
         Span::styled(
-            format!(
-                "⚠ finished with {} error(s) — freed {} — press Esc to close",
-                p.failures,
-                format_bytes(p.total_freed)
+            ascii_text(
+                &format!(
+                    "⚠ finished with {} error(s) — freed {}   [ Close ]",
+                    p.failures,
+                    format_bytes(p.total_freed)
+                ),
+                app.ascii(),
             ),
             Style::default().fg(theme.err),
         )
     };
     lines.push(Line::from(footer));
+
+    let footer_y = area.y + 1 + lines.len().saturating_sub(1) as u16;
 
     f.render_widget(
         Paragraph::new(lines)
@@ -1600,18 +2014,34 @@ fn draw_prune_progress(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
             .wrap(Wrap { trim: false }),
         area,
     );
+    push_region(
+        regions,
+        area.x + 1,
+        footer_y,
+        area.width.saturating_sub(2),
+        ClickTarget::Action(UiAction::CancelOperation),
+    );
 }
 
 /// Icon + color for an apply step status.
 fn step_icon(
     theme: &crate::theme::Theme,
     status: StepStatus,
+    ascii: bool,
 ) -> (&'static str, ratatui::style::Color) {
     match status {
-        StepStatus::Pending => ("○", theme.dim),
-        StepStatus::Running => ("◐", theme.accent),
-        StepStatus::Done => ("✔", theme.ok),
-        StepStatus::Failed => ("✖", theme.err),
+        StepStatus::Pending => (if ascii { "[ ]" } else { "○" }, theme.dim),
+        StepStatus::Running => (if ascii { "[~]" } else { "◐" }, theme.accent),
+        StepStatus::Done => (if ascii { "[x]" } else { "✔" }, theme.ok),
+        StepStatus::Failed => (if ascii { "[!]" } else { "✖" }, theme.err),
+    }
+}
+
+fn glyph<'a>(app: &App, unicode: &'a str, ascii: &'a str) -> &'a str {
+    if app.ascii() {
+        ascii
+    } else {
+        unicode
     }
 }
 
@@ -1651,13 +2081,14 @@ mod tests {
 
     #[test]
     fn truncate_adds_ellipsis_only_when_needed() {
-        assert_eq!(truncate_ellipsis("hello", 10), "hello");
-        assert_eq!(truncate_ellipsis("hello", 5), "hello");
-        assert_eq!(truncate_ellipsis("hello", 4), "hel…");
-        assert_eq!(truncate_ellipsis("hello", 1), "…");
-        assert_eq!(truncate_ellipsis("hello", 0), "");
-        assert_eq!(truncate_ellipsis("界界", 3), "界…");
-        assert_eq!(truncate_ellipsis("e\u{301}", 1), "e\u{301}");
+        assert_eq!(truncate_ellipsis("hello", 10, false), "hello");
+        assert_eq!(truncate_ellipsis("hello", 5, false), "hello");
+        assert_eq!(truncate_ellipsis("hello", 4, false), "hel…");
+        assert_eq!(truncate_ellipsis("hello", 1, false), "…");
+        assert_eq!(truncate_ellipsis("hello", 0, false), "");
+        assert_eq!(truncate_ellipsis("界界", 3, false), "界…");
+        assert_eq!(truncate_ellipsis("e\u{301}", 1, false), "e\u{301}");
+        assert_eq!(truncate_ellipsis("hello", 4, true), "hel.");
     }
 
     #[test]

@@ -102,6 +102,10 @@ pub struct Config {
     #[serde(default = "default_theme")]
     pub theme: String,
 
+    /// Use ASCII-only symbols in the terminal UI.
+    #[serde(default)]
+    pub ascii: bool,
+
     /// Remote/extra hosts.
     #[serde(default)]
     pub hosts: Vec<HostConfig>,
@@ -159,6 +163,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: default_theme(),
+            ascii: false,
             hosts: Vec::new(),
             notify: NotifyConfig::default(),
             schedule: ScheduleConfig::default(),
@@ -306,6 +311,7 @@ fn unknown_config_keys(text: &str) -> Vec<String> {
     let mut unknown = Vec::new();
     let known_root = [
         "theme",
+        "ascii",
         "hosts",
         "notify",
         "schedule",

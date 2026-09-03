@@ -196,6 +196,7 @@ impl TerminalRequest {
 pub enum PaletteAction {
     Refresh,
     CheckAll,
+    CancelChecks,
     OpenPrune,
     PruneAll,
     CycleTheme,
@@ -208,6 +209,7 @@ pub enum PaletteAction {
     ShellSelected,
     ExecSelected,
     AttachSelected,
+    ComposeCommands,
     RestartSelected,
     PauseSelected,
     KillSelected,
@@ -215,9 +217,13 @@ pub enum PaletteAction {
     StartStopSelected,
     DeferSelected,
     ChangelogSelected,
+    TagSelectedImage,
+    PushSelectedImage,
+    CopySelectedReference,
     NextHost,
     NotifyTest,
     ClearDeferrals,
+    ShowMessages,
     Quit,
 }
 
@@ -227,6 +233,7 @@ impl PaletteAction {
         &[
             ("Refresh data", PaletteAction::Refresh),
             ("Check all for updates", PaletteAction::CheckAll),
+            ("Cancel running update checks", PaletteAction::CancelChecks),
             ("Prune menu", PaletteAction::OpenPrune),
             ("Prune everything unused", PaletteAction::PruneAll),
             ("Cycle theme", PaletteAction::CycleTheme),
@@ -251,6 +258,10 @@ impl PaletteAction {
                 "Attach to selected container",
                 PaletteAction::AttachSelected,
             ),
+            (
+                "Show Compose update commands",
+                PaletteAction::ComposeCommands,
+            ),
             ("Restart selected container", PaletteAction::RestartSelected),
             (
                 "Pause/resume selected container",
@@ -263,10 +274,17 @@ impl PaletteAction {
                 PaletteAction::StartStopSelected,
             ),
             ("Changelog of selection", PaletteAction::ChangelogSelected),
+            ("Tag selected image", PaletteAction::TagSelectedImage),
+            ("Push selected image", PaletteAction::PushSelectedImage),
+            (
+                "Copy selected image reference",
+                PaletteAction::CopySelectedReference,
+            ),
             ("Defer selected 30 days", PaletteAction::DeferSelected),
             ("Switch to next host", PaletteAction::NextHost),
             ("Send test notification", PaletteAction::NotifyTest),
             ("Clear all deferrals", PaletteAction::ClearDeferrals),
+            ("Show activity messages", PaletteAction::ShowMessages),
             ("Quit", PaletteAction::Quit),
         ]
     }
@@ -313,6 +331,8 @@ pub enum UiAction {
     Pull,
     Info,
     Filter,
+    ClearFilter,
+    DismissStatus,
     NextHost,
     StartStop,
     Restart,
@@ -338,6 +358,13 @@ pub enum UiAction {
     ConfirmYes,
     ConfirmNo,
     CloseOverlay,
+    CancelOperation,
+    CommitInput,
+    CancelInput,
+    EditChangelogSource,
+    ToggleLogFollow,
+    ToggleLogTimestamps,
+    SearchLogs,
     PaletteItem(usize),
 }
 
@@ -346,6 +373,9 @@ pub enum UiAction {
 pub enum ClickTarget {
     Tab(Tab),
     Row(usize),
+    Host(usize),
+    ListScroll(usize),
+    OverlayScroll(usize),
     Action(UiAction),
     /// A column header; clicking sorts by that column.
     Header(SortKey),
@@ -359,6 +389,38 @@ pub enum ClickTarget {
 pub struct ClickRegion {
     pub rect: Rect,
     pub target: ClickTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusSeverity {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+fn status_severity(message: &str) -> StatusSeverity {
+    let normalized = message.to_lowercase();
+    if normalized.contains("error") || normalized.contains("failed") {
+        StatusSeverity::Error
+    } else if normalized.contains("cancel")
+        || normalized.starts_with("no ")
+        || normalized.contains("disabled")
+        || normalized.contains("cannot")
+        || normalized.contains("must ")
+    {
+        StatusSeverity::Warning
+    } else if normalized.starts_with("removed ")
+        || normalized.starts_with("started ")
+        || normalized.starts_with("stopped ")
+        || normalized.starts_with("restarted ")
+        || normalized.starts_with("copied ")
+        || normalized.contains(" complete")
+    {
+        StatusSeverity::Success
+    } else {
+        StatusSeverity::Info
+    }
 }
 
 impl ClickRegion {
@@ -567,6 +629,14 @@ fn update_rank(info: Option<&UpdateInfo>) -> u8 {
     }
 }
 
+fn char_byte_index(value: &str, character_index: usize) -> usize {
+    value
+        .char_indices()
+        .nth(character_index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(value.len())
+}
+
 /// Messages delivered to the main loop from background tasks and input.
 enum AppEvent {
     Input(CEvent),
@@ -649,6 +719,8 @@ pub struct App {
     log_cancel: Option<tokio::sync::oneshot::Sender<()>>,
 
     status_message: String,
+    sticky_error: Option<String>,
+    status_history: Vec<(StatusSeverity, String)>,
     should_quit: bool,
     terminal_requested: Option<TerminalRequest>,
 
@@ -682,6 +754,7 @@ pub struct App {
 
     /// Text-input overlay buffer, prompt, and purpose.
     input_buffer: String,
+    input_cursor: usize,
     input_prompt: String,
     input_purpose: Option<InputPurpose>,
 
@@ -764,6 +837,8 @@ pub async fn run(config: Config) -> Result<()> {
         log_timestamps: false,
         log_cancel: None,
         status_message: "Loading…".to_string(),
+        sticky_error: None,
+        status_history: Vec::new(),
         should_quit: false,
         terminal_requested: None,
         palette_query: String::new(),
@@ -781,6 +856,7 @@ pub async fn run(config: Config) -> Result<()> {
         operation_cancel: None,
         apply_queue: Vec::new(),
         input_buffer: String::new(),
+        input_cursor: 0,
         input_prompt: String::new(),
         input_purpose: None,
         pending_startup_check,
@@ -932,7 +1008,7 @@ pub async fn run(config: Config) -> Result<()> {
         match rx.recv().await {
             Some(event) => {
                 if let Err(e) = app.handle_event(event).await {
-                    app.status_message = format!("error: {e}");
+                    app.set_status(format!("error: {e}"));
                 }
                 if let Some(request) = app.terminal_requested.take() {
                     input_task.abort();
@@ -942,10 +1018,11 @@ pub async fn run(config: Config) -> Result<()> {
                     let result = run_container_terminal(&request, endpoint);
                     terminal = enter_terminal()?;
                     input_task = spawn_input_reader(tx.clone());
-                    app.status_message = match result {
+                    let message = match result {
                         Ok(()) => format!("{label} closed"),
                         Err(error) => format!("{label} error: {error}"),
                     };
+                    app.set_status(message);
                     app.spawn_reload();
                 }
             }
@@ -974,6 +1051,9 @@ impl App {
     // ── Accessors used by the renderer ─────────────────────────────────────
     pub fn theme(&self) -> &Theme {
         &self.theme
+    }
+    pub fn ascii(&self) -> bool {
+        self.config.ascii
     }
     pub fn tab(&self) -> Tab {
         self.tab
@@ -1033,7 +1113,10 @@ impl App {
         &self.stats
     }
     pub fn status_message(&self) -> &str {
-        &self.status_message
+        self.sticky_error.as_deref().unwrap_or(&self.status_message)
+    }
+    pub fn status_severity(&self) -> StatusSeverity {
+        status_severity(self.status_message())
     }
     pub fn overlay_view(&self) -> &[Line<'static>] {
         &self.overlay_view
@@ -1047,6 +1130,12 @@ impl App {
     }
     pub fn overlay_title(&self) -> &str {
         &self.overlay_title
+    }
+    pub fn log_follow(&self) -> bool {
+        self.log_follow
+    }
+    pub fn log_query(&self) -> &str {
+        &self.log_query
     }
     pub fn palette_query(&self) -> &str {
         &self.palette_query
@@ -1094,12 +1183,18 @@ impl App {
     pub fn multi_host(&self) -> bool {
         self.hosts.len() > 1
     }
+    pub fn host_count(&self) -> usize {
+        self.hosts.len()
+    }
     /// The text-input overlay's prompt and buffer.
     pub fn input_prompt(&self) -> &str {
         &self.input_prompt
     }
     pub fn input_buffer(&self) -> &str {
         &self.input_buffer
+    }
+    pub fn input_cursor(&self) -> usize {
+        self.input_cursor
     }
     /// Total (unfiltered) counts for list titles.
     pub fn total_images(&self) -> usize {
@@ -1142,6 +1237,7 @@ impl App {
                 self.spawn_reload();
             }
             PaletteAction::CheckAll => self.check_all_updates(),
+            PaletteAction::CancelChecks => self.cancel_update_checks(),
             PaletteAction::OpenPrune => self.overlay = Overlay::Prune,
             PaletteAction::PruneAll => self.overlay = Overlay::Confirm(ConfirmAction::PruneAll),
             PaletteAction::CycleTheme => self.cycle_theme(),
@@ -1154,6 +1250,7 @@ impl App {
             PaletteAction::ShellSelected => self.open_exec_shell(),
             PaletteAction::ExecSelected => self.prompt_exec_command(),
             PaletteAction::AttachSelected => self.attach_selected(),
+            PaletteAction::ComposeCommands => self.open_compose_commands(),
             PaletteAction::RestartSelected => self.restart_selected(),
             PaletteAction::PauseSelected => self.toggle_pause(),
             PaletteAction::KillSelected => self.confirm_kill_selected(),
@@ -1161,6 +1258,9 @@ impl App {
             PaletteAction::StartStopSelected => self.toggle_start_stop(),
             PaletteAction::DeferSelected => self.defer_selected(),
             PaletteAction::ChangelogSelected => self.open_changelog(),
+            PaletteAction::TagSelectedImage => self.tag_selected_image(),
+            PaletteAction::PushSelectedImage => self.push_selected_image(),
+            PaletteAction::CopySelectedReference => self.copy_selected_reference(),
             PaletteAction::NextHost => self.open_host_picker(),
             PaletteAction::NotifyTest => self.send_test_notification(),
             PaletteAction::ClearDeferrals => {
@@ -1169,6 +1269,7 @@ impl App {
                 let _ = self.state.save();
                 self.status_message = format!("cleared {n} deferral(s)");
             }
+            PaletteAction::ShowMessages => self.open_status_history(),
             PaletteAction::Quit => self.should_quit = true,
         }
     }
@@ -1460,7 +1561,7 @@ impl App {
                     self.log_follow = false;
                     self.log_cancel = None;
                     if let Some(error) = error {
-                        self.status_message = format!("log follow ended: {error}");
+                        self.set_status(format!("log follow ended: {error}"));
                     }
                 }
             }
@@ -1505,7 +1606,7 @@ impl App {
             }
             AppEvent::HostConnectFailed(host_switch_generation, message) => {
                 if host_switch_generation == self.host_switch_generation {
-                    self.status_message = message;
+                    self.set_status(message);
                 }
             }
             AppEvent::ContainerDetails(host_generation, request_generation, title, pairs) => {
@@ -1576,9 +1677,7 @@ impl App {
                     }
                 }
             }
-            AppEvent::Message(msg) => {
-                self.status_message = msg;
-            }
+            AppEvent::Message(msg) => self.set_status(msg),
         }
         Ok(())
     }
@@ -1614,7 +1713,7 @@ impl App {
                 }
             }
             Err(error) => {
-                self.status_message = format!("config reload failed: {error}");
+                self.set_status(format!("config reload failed: {error}"));
             }
         }
     }
@@ -1681,6 +1780,8 @@ impl App {
             (KeyCode::Char('3'), _) => self.set_tab(Tab::Space),
             (KeyCode::Down, _) | (KeyCode::Char('j'), _) => self.move_selection(1),
             (KeyCode::Up, _) | (KeyCode::Char('k'), _) => self.move_selection(-1),
+            (KeyCode::PageDown, _) => self.move_selection_clamped(10),
+            (KeyCode::PageUp, _) => self.move_selection_clamped(-10),
             (KeyCode::Home, _) | (KeyCode::Char('g'), _) => self.selected = 0,
             (KeyCode::End, _) | (KeyCode::Char('G'), _) => {
                 self.selected = self.row_count().saturating_sub(1);
@@ -1809,12 +1910,7 @@ impl App {
                 }
                 KeyCode::Char('f') => self.toggle_log_follow(),
                 KeyCode::Char('t') => self.toggle_log_timestamps(),
-                KeyCode::Char('/') => {
-                    self.input_buffer = self.log_query.clone();
-                    self.input_prompt = "Search logs".to_string();
-                    self.input_purpose = Some(InputPurpose::LogSearch);
-                    self.overlay = Overlay::Input;
-                }
+                KeyCode::Char('/') => self.begin_log_search(),
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(1));
                 }
@@ -1868,21 +1964,24 @@ impl App {
                 _ => {}
             },
             Overlay::Input => match key.code {
-                KeyCode::Esc => {
-                    let was_log_search = self.input_purpose == Some(InputPurpose::LogSearch);
-                    self.input_purpose = None;
-                    self.overlay = if was_log_search {
-                        Overlay::Logs
-                    } else {
-                        Overlay::None
-                    };
-                }
+                KeyCode::Esc => self.cancel_input(),
                 KeyCode::Enter => self.commit_input(),
-                KeyCode::Backspace => {
-                    self.input_buffer.pop();
+                KeyCode::Left => self.input_cursor = self.input_cursor.saturating_sub(1),
+                KeyCode::Right => {
+                    self.input_cursor =
+                        (self.input_cursor + 1).min(self.input_buffer.chars().count());
+                }
+                KeyCode::Home => self.input_cursor = 0,
+                KeyCode::End => self.input_cursor = self.input_buffer.chars().count(),
+                KeyCode::Backspace => self.input_backspace(),
+                KeyCode::Delete => self.input_delete(),
+                KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.input_delete_word()
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.input_buffer.push(c);
+                    let byte = char_byte_index(&self.input_buffer, self.input_cursor);
+                    self.input_buffer.insert(byte, c);
+                    self.input_cursor += 1;
                 }
                 _ => {}
             },
@@ -1953,7 +2052,7 @@ impl App {
             return;
         }
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
                 let hit = self
                     .regions
                     .iter()
@@ -1963,6 +2062,14 @@ impl App {
                 match hit {
                     Some(ClickTarget::Tab(tab)) => self.set_tab(tab),
                     Some(ClickTarget::Row(i)) => self.click_row(i),
+                    Some(ClickTarget::Host(i)) => {
+                        self.overlay = Overlay::None;
+                        self.connect_host(i);
+                    }
+                    Some(ClickTarget::ListScroll(i)) => {
+                        self.selected = i.min(self.row_count().saturating_sub(1));
+                    }
+                    Some(ClickTarget::OverlayScroll(i)) => self.set_overlay_scroll(i),
                     Some(ClickTarget::Action(a)) => self.run_ui_action(a),
                     Some(ClickTarget::Header(key)) => self.sort_by(key),
                     Some(ClickTarget::Inert) => {}
@@ -1974,29 +2081,43 @@ impl App {
                             && self.apply.as_ref().map(|a| !a.finished).unwrap_or(false);
                         let prune_running = matches!(self.overlay, Overlay::PruneProgress)
                             && self.prune.as_ref().map(|p| !p.finished).unwrap_or(false);
-                        if self.overlay != Overlay::None
+                        if self.overlay == Overlay::Input {
+                            self.cancel_input();
+                        } else if self.overlay != Overlay::None
                             && !matches!(self.overlay, Overlay::Confirm(_))
                             && !apply_running
                             && !prune_running
                         {
-                            self.overlay = Overlay::None;
-                            self.overlay_view.clear();
+                            self.close_overlay();
                         }
                     }
                 }
             }
             MouseEventKind::ScrollDown => {
-                if self.overlay_is_scrollable() {
+                if self.overlay == Overlay::HostPicker && !self.hosts.is_empty() {
+                    self.host_picker_index = (self.host_picker_index + 1).min(self.hosts.len() - 1);
+                    self.refresh_host_picker_view();
+                } else if self.overlay == Overlay::Palette {
+                    let len = self.palette_matches().len();
+                    if len > 0 {
+                        self.palette_index = (self.palette_index + 1).min(len - 1);
+                    }
+                } else if self.overlay_is_scrollable() {
                     self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(1));
                 } else if self.overlay == Overlay::None {
-                    self.move_selection(1);
+                    self.move_selection_clamped(1);
                 }
             }
             MouseEventKind::ScrollUp => {
-                if self.overlay_is_scrollable() {
+                if self.overlay == Overlay::HostPicker {
+                    self.host_picker_index = self.host_picker_index.saturating_sub(1);
+                    self.refresh_host_picker_view();
+                } else if self.overlay == Overlay::Palette {
+                    self.palette_index = self.palette_index.saturating_sub(1);
+                } else if self.overlay_is_scrollable() {
                     self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(1));
                 } else if self.overlay == Overlay::None {
-                    self.move_selection(-1);
+                    self.move_selection_clamped(-1);
                 }
             }
             _ => {}
@@ -2046,6 +2167,17 @@ impl App {
                     self.selected = 0;
                 }
             }
+            UiAction::ClearFilter => {
+                self.filter.clear();
+                self.filter_active = false;
+                self.selected = 0;
+            }
+            UiAction::DismissStatus => {
+                self.sticky_error = None;
+                if status_severity(&self.status_message) == StatusSeverity::Error {
+                    self.status_message = "status message dismissed".to_string();
+                }
+            }
             UiAction::NextHost => self.open_host_picker(),
             UiAction::StartStop => self.toggle_start_stop(),
             UiAction::Restart => self.restart_selected(),
@@ -2088,10 +2220,14 @@ impl App {
                 }
             }
             UiAction::ConfirmNo => self.overlay = Overlay::None,
-            UiAction::CloseOverlay => {
-                self.overlay = Overlay::None;
-                self.overlay_view.clear();
-            }
+            UiAction::CloseOverlay => self.close_overlay(),
+            UiAction::CancelOperation => self.cancel_operation(),
+            UiAction::CommitInput => self.commit_input(),
+            UiAction::CancelInput => self.cancel_input(),
+            UiAction::EditChangelogSource => self.edit_changelog_source(),
+            UiAction::ToggleLogFollow => self.toggle_log_follow(),
+            UiAction::ToggleLogTimestamps => self.toggle_log_timestamps(),
+            UiAction::SearchLogs => self.begin_log_search(),
             UiAction::PaletteItem(i) => {
                 if let Some((_, act)) = self.palette_matches().get(i).copied() {
                     self.overlay = Overlay::None;
@@ -2118,6 +2254,41 @@ impl App {
         self.clamp_selection();
     }
 
+    fn set_status(&mut self, message: String) {
+        let severity = status_severity(&message);
+        if severity == StatusSeverity::Error {
+            self.sticky_error = Some(message.clone());
+        }
+        self.status_history.push((severity, message.clone()));
+        if self.status_history.len() > 100 {
+            self.status_history.remove(0);
+        }
+        self.status_message = message;
+    }
+
+    fn open_status_history(&mut self) {
+        self.overlay_title = "Activity".to_string();
+        self.overlay_view = if self.status_history.is_empty() {
+            vec![Line::from("No activity messages yet.")]
+        } else {
+            self.status_history
+                .iter()
+                .rev()
+                .map(|(severity, message)| {
+                    let label = match severity {
+                        StatusSeverity::Info => "INFO",
+                        StatusSeverity::Success => "OK",
+                        StatusSeverity::Warning => "WARN",
+                        StatusSeverity::Error => "ERROR",
+                    };
+                    Line::from(format!("{label:<5} {message}"))
+                })
+                .collect()
+        };
+        self.overlay_scroll.set(0);
+        self.overlay = Overlay::ContainerInfo;
+    }
+
     /// Open the update-details overlay for the selection, if there is one.
     fn open_details(&mut self) {
         if let Some(project) = self.selected_project() {
@@ -2140,6 +2311,95 @@ impl App {
         let cur = self.selected as i32;
         let next = (cur + delta).rem_euclid(count as i32);
         self.selected = next as usize;
+    }
+
+    fn move_selection_clamped(&mut self, delta: i32) {
+        let last = self.row_count().saturating_sub(1) as i32;
+        self.selected = (self.selected as i32 + delta).clamp(0, last) as usize;
+    }
+
+    fn cancel_operation(&mut self) {
+        let running = self.apply.as_ref().is_some_and(|state| !state.finished)
+            || self.prune.as_ref().is_some_and(|state| !state.finished);
+        if running {
+            if let Some(cancel) = &self.operation_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.apply_queue.clear();
+                self.status_message = "cancellation requested…".to_string();
+            }
+        } else {
+            self.overlay = Overlay::None;
+        }
+    }
+
+    fn cancel_input(&mut self) {
+        let was_log_search = self.input_purpose == Some(InputPurpose::LogSearch);
+        let was_changelog_source =
+            matches!(self.input_purpose, Some(InputPurpose::ChangelogSource(_)));
+        self.input_purpose = None;
+        self.overlay = if was_log_search {
+            Overlay::Logs
+        } else if was_changelog_source {
+            Overlay::UpdateDetails
+        } else {
+            Overlay::None
+        };
+    }
+
+    fn close_overlay(&mut self) {
+        if self.overlay == Overlay::Logs {
+            self.stop_log_follow();
+        }
+        self.overlay = Overlay::None;
+        self.overlay_view.clear();
+    }
+
+    fn begin_log_search(&mut self) {
+        self.input_buffer = self.log_query.clone();
+        self.input_cursor = self.input_buffer.chars().count();
+        self.input_prompt = "Search logs".to_string();
+        self.input_purpose = Some(InputPurpose::LogSearch);
+        self.overlay = Overlay::Input;
+    }
+
+    fn input_backspace(&mut self) {
+        if self.input_cursor == 0 {
+            return;
+        }
+        let start = char_byte_index(&self.input_buffer, self.input_cursor - 1);
+        let end = char_byte_index(&self.input_buffer, self.input_cursor);
+        self.input_buffer.replace_range(start..end, "");
+        self.input_cursor -= 1;
+    }
+
+    fn input_delete(&mut self) {
+        if self.input_cursor >= self.input_buffer.chars().count() {
+            return;
+        }
+        let start = char_byte_index(&self.input_buffer, self.input_cursor);
+        let end = char_byte_index(&self.input_buffer, self.input_cursor + 1);
+        self.input_buffer.replace_range(start..end, "");
+    }
+
+    fn input_delete_word(&mut self) {
+        while self.input_cursor > 0
+            && self
+                .input_buffer
+                .chars()
+                .nth(self.input_cursor - 1)
+                .is_some_and(char::is_whitespace)
+        {
+            self.input_backspace();
+        }
+        while self.input_cursor > 0
+            && self
+                .input_buffer
+                .chars()
+                .nth(self.input_cursor - 1)
+                .is_some_and(|character| !character.is_whitespace())
+        {
+            self.input_backspace();
+        }
     }
 
     fn clamp_selection(&mut self) {
@@ -2307,10 +2567,11 @@ impl App {
         let next = Theme::next(self.theme.name);
         self.theme = Theme::by_name(next);
         self.config.theme = next.to_string();
-        self.status_message = match self.config.save() {
+        let message = match self.config.save() {
             Ok(()) => format!("theme: {next}"),
             Err(error) => format!("theme changed, but config save failed: {error}"),
         };
+        self.set_status(message);
     }
 
     /// Toggle mouse capture. With capture off, the terminal handles the mouse so
@@ -2597,6 +2858,7 @@ impl App {
             return;
         };
         self.input_buffer = image.primary_reference().unwrap_or_default();
+        self.input_cursor = self.input_buffer.chars().count();
         self.input_prompt = "New image reference".to_string();
         self.input_purpose = Some(InputPurpose::TagImage(image.id.clone()));
         self.overlay = Overlay::Input;
@@ -2858,6 +3120,7 @@ impl App {
             .or_else(|| registry::resolve_source(&image, None))
             .unwrap_or_default();
         self.input_buffer = current;
+        self.input_cursor = self.input_buffer.chars().count();
         self.input_prompt = format!("Changelog owner/repo for {image}");
         self.input_purpose = Some(InputPurpose::ChangelogSource(image));
         self.overlay = Overlay::Input;
@@ -2878,6 +3141,8 @@ impl App {
                     self.status_message = format!("changelog source for {image} = {value}");
                 }
                 let _ = self.state.save();
+                self.overlay = Overlay::UpdateDetails;
+                return;
             }
             Some(InputPurpose::RenameContainer(id)) => {
                 if value.is_empty() || value.contains('/') {
@@ -3199,6 +3464,7 @@ impl App {
             return;
         };
         self.input_buffer.clear();
+        self.input_cursor = 0;
         self.input_prompt = format!("Command to run in {}", container.name);
         self.input_purpose = Some(InputPurpose::ExecCommand(container.id));
         self.overlay = Overlay::Input;
@@ -3272,6 +3538,7 @@ impl App {
             return;
         };
         self.input_buffer = container.name.clone();
+        self.input_cursor = self.input_buffer.chars().count();
         self.input_prompt = format!("New name for {}", container.name);
         self.input_purpose = Some(InputPurpose::RenameContainer(container.id));
         self.overlay = Overlay::Input;
@@ -3688,6 +3955,8 @@ mod tests {
             log_timestamps: false,
             log_cancel: None,
             status_message: "Loading…".to_string(),
+            sticky_error: None,
+            status_history: Vec::new(),
             should_quit: false,
             terminal_requested: None,
             collapsed_projects: HashSet::new(),
@@ -3706,6 +3975,7 @@ mod tests {
             operation_cancel: None,
             apply_queue: Vec::new(),
             input_buffer: String::new(),
+            input_cursor: 0,
             input_prompt: String::new(),
             input_purpose: None,
             pending_startup_check: false,
@@ -3741,6 +4011,13 @@ mod tests {
         let mut regions = Vec::new();
         terminal.draw(|f| ui::draw(f, app, &mut regions)).unwrap();
         buffer_rows(terminal.backend().buffer())
+    }
+
+    fn render_regions(app: &App) -> Vec<ClickRegion> {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut regions = Vec::new();
+        terminal.draw(|f| ui::draw(f, app, &mut regions)).unwrap();
+        regions
     }
 
     fn compose_container(name: &str, service: &str) -> ContainerInfo {
@@ -3801,6 +4078,92 @@ mod tests {
         let text = render(&app).join("\n");
         assert!(text.contains("Help"));
         assert!(text.contains("quit"));
+    }
+
+    #[test]
+    fn host_picker_rows_are_clickable() {
+        let mut app = test_app();
+        app.hosts
+            .push(("remote".to_string(), Some("ssh://remote".to_string())));
+        app.open_host_picker();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut regions = Vec::new();
+        terminal.draw(|f| ui::draw(f, &app, &mut regions)).unwrap();
+
+        assert!(regions
+            .iter()
+            .any(|region| region.target == ClickTarget::Host(1)));
+    }
+
+    #[test]
+    fn mouse_actions_cover_interactive_overlays_and_space() {
+        let mut app = test_app();
+
+        app.overlay = Overlay::Input;
+        let regions = render_regions(&app);
+        assert!(regions
+            .iter()
+            .any(|region| { region.target == ClickTarget::Action(UiAction::CommitInput) }));
+        assert!(regions
+            .iter()
+            .any(|region| { region.target == ClickTarget::Action(UiAction::CancelInput) }));
+
+        app.overlay = Overlay::ApplyProgress;
+        app.apply = Some(ApplyState::new("test".to_string()));
+        assert!(render_regions(&app)
+            .iter()
+            .any(|region| { region.target == ClickTarget::Action(UiAction::CancelOperation) }));
+
+        app.overlay = Overlay::Logs;
+        app.overlay_title = "logs".to_string();
+        let regions = render_regions(&app);
+        assert!(regions
+            .iter()
+            .any(|region| { region.target == ClickTarget::Action(UiAction::ToggleLogFollow) }));
+        assert!(regions
+            .iter()
+            .any(|region| { region.target == ClickTarget::Action(UiAction::SearchLogs) }));
+
+        app.overlay = Overlay::None;
+        app.tab = Tab::Images;
+        app.filter = "web".to_string();
+        assert!(render_regions(&app)
+            .iter()
+            .any(|region| { region.target == ClickTarget::Action(UiAction::ClearFilter) }));
+
+        app.filter.clear();
+        app.tab = Tab::Space;
+        app.usage = Some(DiskUsage::default());
+        assert!(render_regions(&app)
+            .iter()
+            .any(|region| { region.target == ClickTarget::Action(UiAction::PruneVolumes) }));
+    }
+
+    #[test]
+    fn mouse_wheel_clamps_at_list_edges() {
+        let mut app = test_app();
+        app.tab = Tab::Containers;
+        app.containers = vec![
+            compose_container("demo-web-1", "web"),
+            compose_container("demo-db-1", "db"),
+        ];
+        app.selected = app.row_count() - 1;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.selected, app.row_count() - 1);
+
+        app.selected = 0;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.selected, 0);
     }
 
     #[test]
@@ -3868,6 +4231,32 @@ mod tests {
         let consecutive = fuzzy_score("ref", "Refresh").unwrap();
         let scattered = fuzzy_score("rsh", "Refresh").unwrap();
         assert!(consecutive > scattered);
+    }
+
+    #[test]
+    fn status_severity_distinguishes_errors_and_success() {
+        assert_eq!(
+            status_severity("host connect failed"),
+            StatusSeverity::Error
+        );
+        assert_eq!(status_severity("removed web"), StatusSeverity::Success);
+        assert_eq!(
+            status_severity("no updates available"),
+            StatusSeverity::Warning
+        );
+        assert_eq!(status_severity("refreshing"), StatusSeverity::Info);
+    }
+
+    #[test]
+    fn input_editing_respects_cursor_position() {
+        let mut app = test_app();
+        app.input_buffer = "one two".to_string();
+        app.input_cursor = 3;
+        app.input_delete();
+        assert_eq!(app.input_buffer, "onetwo");
+        app.input_delete_word();
+        assert_eq!(app.input_buffer, "two");
+        assert_eq!(app.input_cursor, 0);
     }
 
     #[test]

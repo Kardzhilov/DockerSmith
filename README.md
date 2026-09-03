@@ -90,7 +90,7 @@ to the installed `docker` CLI.
   produce a warning.
 - **Self-update** — `dockersmith self-update` swaps in the latest release binary,
   verified against its published SHA-256 checksum.
-- **Themes** (`T`) — midnight, solar, gruvbox, mono.
+- **Themes** (`T`) — midnight, solar, gruvbox, solar-light, ANSI, and mono.
 - **Mouse-driven** — everything is clickable: tabs, list rows (click to select, click
   again for details), footer shortcuts, the prune menu, command palette, and
   confirmation buttons. The scroll wheel moves the selection and scrolls overlays.
@@ -213,7 +213,8 @@ On Linux, config follows `XDG_CONFIG_HOME` and defaults to
 `DOCKERSMITH_CONFIG` and `DOCKERSMITH_STATE` to override either path:
 
 ```toml
-theme = "midnight"          # midnight | solar | gruvbox | mono
+theme = "midnight"          # midnight | solar | gruvbox | solar-light | ansi | mono
+ascii = false               # use ASCII-only TUI symbols for limited fonts/locales
 check_on_start = true       # run a full update check automatically on launch
 cache_ttl_minutes = 360     # older saved verdicts render as stale
 health_timeout_seconds = 30 # replacement healthcheck deadline (1..3600)
