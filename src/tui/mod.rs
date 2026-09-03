@@ -3,12 +3,13 @@
 mod ui;
 
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::io::{self, Stdout};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Stdout, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use base64::Engine;
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event as CEvent, EventStream, KeyCode, KeyEvent,
     KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -130,6 +131,7 @@ pub enum Overlay {
     Help,
     Logs,
     Changelog,
+    HostPicker,
     Prune,
     /// Fuzzy command palette.
     Palette,
@@ -152,6 +154,41 @@ pub enum Overlay {
 pub enum InputPurpose {
     /// Pin the GitHub `owner/repo` changelog source for an image reference.
     ChangelogSource(String),
+    /// Rename a container by id.
+    RenameContainer(String),
+    /// Filter the active container log buffer.
+    LogSearch,
+    /// Add a new tag to the source image id.
+    TagImage(String),
+    /// Run an interactive command in a container by id.
+    ExecCommand(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ContainerRow<'a> {
+    Project {
+        name: &'a str,
+        count: usize,
+        collapsed: bool,
+    },
+    Container(&'a ContainerInfo),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminalRequest {
+    Shell(String),
+    Exec { id: String, command: String },
+    Attach(String),
+}
+
+impl TerminalRequest {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Shell(_) => "container shell",
+            Self::Exec { .. } => "container command",
+            Self::Attach(_) => "container attach",
+        }
+    }
 }
 
 /// An action invokable from the command palette.
@@ -168,7 +205,13 @@ pub enum PaletteAction {
     ApplySelected,
     ApplyAll,
     LogsSelected,
+    ShellSelected,
+    ExecSelected,
+    AttachSelected,
     RestartSelected,
+    PauseSelected,
+    KillSelected,
+    RenameSelected,
     StartStopSelected,
     DeferSelected,
     ChangelogSelected,
@@ -196,7 +239,25 @@ impl PaletteAction {
             ),
             ("Apply all available updates", PaletteAction::ApplyAll),
             ("Logs of selected container", PaletteAction::LogsSelected),
+            (
+                "Open shell in selected container",
+                PaletteAction::ShellSelected,
+            ),
+            (
+                "Run command in selected container",
+                PaletteAction::ExecSelected,
+            ),
+            (
+                "Attach to selected container",
+                PaletteAction::AttachSelected,
+            ),
             ("Restart selected container", PaletteAction::RestartSelected),
+            (
+                "Pause/resume selected container",
+                PaletteAction::PauseSelected,
+            ),
+            ("Kill selected container", PaletteAction::KillSelected),
+            ("Rename selected container", PaletteAction::RenameSelected),
             (
                 "Start/stop selected container",
                 PaletteAction::StartStopSelected,
@@ -222,7 +283,8 @@ pub enum ConfirmAction {
     PruneBuildCache,
     PruneAll,
     ApplyUpdate(String, String),
-    ApplyAll(usize),
+    ApplyAll(Vec<(String, String)>),
+    KillContainer(String, String),
 }
 
 impl ConfirmAction {
@@ -232,6 +294,7 @@ impl ConfirmAction {
             self,
             ConfirmAction::RemoveContainer(..)
                 | ConfirmAction::RemoveImage(..)
+                | ConfirmAction::KillContainer(..)
                 | ConfirmAction::PruneVolumes
                 | ConfirmAction::PruneAll
         )
@@ -253,6 +316,9 @@ pub enum UiAction {
     NextHost,
     StartStop,
     Restart,
+    Pause,
+    Kill,
+    Rename,
     Logs,
     Changelog,
     Remove,
@@ -449,6 +515,7 @@ pub enum PruneEvent {
     Start(usize),
     Done(usize, i64),
     Failed(usize, String),
+    Cancelled,
     Finished,
 }
 
@@ -494,8 +561,9 @@ fn update_rank(info: Option<&UpdateInfo>) -> u8 {
         Some(UpdateStatus::Checking) => 1,
         Some(UpdateStatus::UpToDate) => 2,
         Some(UpdateStatus::LocalOnly) => 3,
-        Some(UpdateStatus::Error(_)) => 4,
-        None => 5,
+        Some(UpdateStatus::ComparisonUnavailable) => 4,
+        Some(UpdateStatus::Error(_)) => 5,
+        None => 6,
     }
 }
 
@@ -504,23 +572,31 @@ enum AppEvent {
     Input(CEvent),
     Tick,
     /// An update check completed for a host/reference/local-image cache key.
-    UpdateResult(String, String, UpdateInfo),
+    UpdateResult(Option<u64>, String, String, UpdateInfo),
     /// Data reloaded from the daemon.
-    Reloaded(ReloadData),
+    Reloaded(u64, u64, ReloadData),
+    /// A host-bound task requested a fresh reload.
+    RequestReload(u64),
     /// Container logs loaded.
-    Logs(Vec<String>),
+    Logs(u64, u64, Vec<String>),
+    /// One line from an active log-follow stream.
+    LogLine(u64, u64, String),
+    /// The active log-follow stream ended.
+    LogFollowEnded(u64, u64, Option<String>),
     /// Changelog releases loaded.
-    Changelog(String, Vec<registry::Release>),
+    Changelog(u64, u64, String, Vec<registry::Release>),
     /// A stats sample for a container.
-    Stats(String, ContainerStats),
-    /// A newly connected client after a host switch (index, client).
-    HostConnected(usize, DockerClient),
+    Stats(u64, String, ContainerStats),
+    /// A newly connected client after a host switch (request, index, client).
+    HostConnected(u64, usize, DockerClient),
+    /// A host connection attempt failed (request, message).
+    HostConnectFailed(u64, String),
     /// Inspect details for a container (title, label/value pairs).
-    ContainerDetails(String, Vec<(String, String)>),
+    ContainerDetails(u64, u64, String, Vec<(String, String)>),
     /// A structured container-update progress event.
-    Apply(ApplyProgress),
+    Apply(u64, ApplyProgress),
     /// A structured prune progress event.
-    Prune(PruneEvent),
+    Prune(u64, PruneEvent),
     /// A transient status message.
     Message(String),
 }
@@ -554,6 +630,7 @@ pub struct App {
     /// Sort column and direction (`true` = descending) for each list tab.
     sort_images: (SortKey, bool),
     sort_containers: (SortKey, bool),
+    collapsed_projects: HashSet<String>,
 
     /// host/reference/local-image key -> latest known update status.
     updates: HashMap<String, UpdateInfo>,
@@ -564,9 +641,16 @@ pub struct App {
     overlay_view: Vec<Line<'static>>,
     overlay_scroll: Cell<usize>,
     overlay_title: String,
+    log_lines: Vec<String>,
+    log_query: String,
+    log_container: Option<String>,
+    log_follow: bool,
+    log_timestamps: bool,
+    log_cancel: Option<tokio::sync::oneshot::Sender<()>>,
 
     status_message: String,
     should_quit: bool,
+    terminal_requested: Option<TerminalRequest>,
 
     /// Command palette query and selected index.
     palette_query: String,
@@ -579,6 +663,19 @@ pub struct App {
     /// Configured hosts as `(name, endpoint)`; `None` endpoint means the local socket.
     hosts: Vec<(String, Option<String>)>,
     host_index: usize,
+    /// Incremented whenever the active Docker host changes.
+    host_generation: u64,
+    /// Latest requested host connection; stale results are ignored.
+    host_switch_generation: u64,
+    host_picker_index: usize,
+    /// Latest reload request for the active host.
+    reload_generation: u64,
+    /// Latest details/logs/changelog request.
+    request_generation: u64,
+    /// Latest apply operation; late progress from older operations is ignored.
+    apply_generation: u64,
+    /// Cooperative cancellation token for the active pull/apply/prune operation.
+    operation_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 
     /// Pending batch-apply queue of `(container_id, image)`.
     apply_queue: Vec<(String, String)>,
@@ -609,9 +706,12 @@ pub struct App {
     /// Whether runtime state has unsaved changes, and when it was last flushed.
     state_dirty: bool,
     last_state_save: Instant,
+    config_modified: Option<std::time::SystemTime>,
 
     /// Shared cap for manual/startup registry checks.
     update_limit: Arc<Semaphore>,
+    /// Abort handles for outstanding manual update-check tasks.
+    update_tasks: Vec<tokio::task::AbortHandle>,
 
     tx: UnboundedSender<AppEvent>,
 }
@@ -636,6 +736,7 @@ pub async fn run(config: Config) -> Result<()> {
         hosts.push((h.name.clone(), Some(h.endpoint.clone())));
     }
     let pending_startup_check = config.check_on_start;
+    let config_modified = Config::modified_time();
     let mut app = App {
         client,
         state,
@@ -650,19 +751,34 @@ pub async fn run(config: Config) -> Result<()> {
         sel_containers: 0,
         sort_images: (SortKey::Name, false),
         sort_containers: (SortKey::Name, false),
+        collapsed_projects: HashSet::new(),
         updates,
         stats: HashMap::new(),
         overlay_view: Vec::new(),
         overlay_scroll: Cell::new(0),
         overlay_title: String::new(),
+        log_lines: Vec::new(),
+        log_query: String::new(),
+        log_container: None,
+        log_follow: false,
+        log_timestamps: false,
+        log_cancel: None,
         status_message: "Loading…".to_string(),
         should_quit: false,
+        terminal_requested: None,
         palette_query: String::new(),
         palette_index: 0,
         filter: String::new(),
         filter_active: false,
         hosts,
         host_index: 0,
+        host_generation: 0,
+        host_switch_generation: 0,
+        host_picker_index: 0,
+        reload_generation: 0,
+        request_generation: 0,
+        apply_generation: 0,
+        operation_cancel: None,
         apply_queue: Vec::new(),
         input_buffer: String::new(),
         input_prompt: String::new(),
@@ -675,34 +791,14 @@ pub async fn run(config: Config) -> Result<()> {
         list_offset: Cell::new(0),
         state_dirty: false,
         last_state_save: Instant::now(),
+        config_modified,
         update_limit: Arc::new(Semaphore::new(4)),
+        update_tasks: Vec::new(),
         config,
         tx: tx.clone(),
     };
 
-    // Input reader task.
-    {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let mut reader = EventStream::new();
-            let mut tick = tokio::time::interval(Duration::from_millis(1000));
-            loop {
-                tokio::select! {
-                    maybe_event = reader.next() => {
-                        match maybe_event {
-                            Some(Ok(ev)) => {
-                                if tx.send(AppEvent::Input(ev)).is_err() { break; }
-                            }
-                            Some(Err(_)) | None => break,
-                        }
-                    }
-                    _ = tick.tick() => {
-                        if tx.send(AppEvent::Tick).is_err() { break; }
-                    }
-                }
-            }
-        });
-    }
+    let mut input_task = spawn_input_reader(tx.clone());
 
     // Initial data load.
     app.spawn_reload();
@@ -717,7 +813,13 @@ pub async fn run(config: Config) -> Result<()> {
                 .iter()
                 .map(|host| (host.name.clone(), Some(host.endpoint.clone()))),
         );
-        let interval = Duration::from_secs(app.config.schedule.interval_minutes.max(1) * 60);
+        let interval = Duration::from_secs(
+            app.config
+                .schedule
+                .interval_minutes
+                .clamp(1, 525_600)
+                .saturating_mul(60),
+        );
         let notify = app.config.notify.clone();
         let scheduler_tx = tx.clone();
         tokio::spawn(async move {
@@ -744,11 +846,19 @@ pub async fn run(config: Config) -> Result<()> {
                         },
                         None => local_client.clone(),
                     };
-                    let containers = client.list_containers(true).await.unwrap_or_default();
+                    let containers = match client.list_containers(true).await {
+                        Ok(containers) => containers,
+                        Err(error) => {
+                            let _ = scheduler_tx.send(AppEvent::Message(format!(
+                                "scheduler: {host_name}: listing containers failed: {error}"
+                            )));
+                            continue;
+                        }
+                    };
                     let checks = futures_util::stream::iter(
                         containers
                             .into_iter()
-                            .filter(|c| !state.is_deferred(&c.image)),
+                            .filter(|c| c.updates_enabled && !state.is_deferred(&c.image)),
                     )
                     .map(|container| {
                         let client = client.clone();
@@ -766,6 +876,7 @@ pub async fn run(config: Config) -> Result<()> {
                         let key =
                             update_cache_key(host_name, &container.image, &container.image_id);
                         let _ = scheduler_tx.send(AppEvent::UpdateResult(
+                            None,
                             key.clone(),
                             container.image.clone(),
                             info.clone(),
@@ -823,6 +934,20 @@ pub async fn run(config: Config) -> Result<()> {
                 if let Err(e) = app.handle_event(event).await {
                     app.status_message = format!("error: {e}");
                 }
+                if let Some(request) = app.terminal_requested.take() {
+                    input_task.abort();
+                    restore_terminal(&mut terminal)?;
+                    let endpoint = app.hosts[app.host_index].1.as_deref();
+                    let label = request.label();
+                    let result = run_container_terminal(&request, endpoint);
+                    terminal = enter_terminal()?;
+                    input_task = spawn_input_reader(tx.clone());
+                    app.status_message = match result {
+                        Ok(()) => format!("{label} closed"),
+                        Err(error) => format!("{label} error: {error}"),
+                    };
+                    app.spawn_reload();
+                }
             }
             None => break Ok(()),
         }
@@ -835,6 +960,17 @@ pub async fn run(config: Config) -> Result<()> {
 }
 
 impl App {
+    fn refresh_log_view(&mut self) {
+        let query = self.log_query.trim().to_lowercase();
+        self.overlay_view = self
+            .log_lines
+            .iter()
+            .filter(|line| query.is_empty() || fuzzy_score(&query, line).is_some())
+            .cloned()
+            .map(Line::from)
+            .collect();
+    }
+
     // ── Accessors used by the renderer ─────────────────────────────────────
     pub fn theme(&self) -> &Theme {
         &self.theme
@@ -1015,11 +1151,17 @@ impl App {
             PaletteAction::ApplySelected => self.apply_selected_update(),
             PaletteAction::ApplyAll => self.apply_all_updates(),
             PaletteAction::LogsSelected => self.open_logs(),
+            PaletteAction::ShellSelected => self.open_exec_shell(),
+            PaletteAction::ExecSelected => self.prompt_exec_command(),
+            PaletteAction::AttachSelected => self.attach_selected(),
             PaletteAction::RestartSelected => self.restart_selected(),
+            PaletteAction::PauseSelected => self.toggle_pause(),
+            PaletteAction::KillSelected => self.confirm_kill_selected(),
+            PaletteAction::RenameSelected => self.rename_selected(),
             PaletteAction::StartStopSelected => self.toggle_start_stop(),
             PaletteAction::DeferSelected => self.defer_selected(),
             PaletteAction::ChangelogSelected => self.open_changelog(),
-            PaletteAction::NextHost => self.next_host(),
+            PaletteAction::NextHost => self.open_host_picker(),
             PaletteAction::NotifyTest => self.send_test_notification(),
             PaletteAction::ClearDeferrals => {
                 let n = self.state.deferred.len();
@@ -1035,35 +1177,128 @@ impl App {
     fn row_count(&self) -> usize {
         match self.tab {
             Tab::Images => self.visible_images().len(),
-            Tab::Containers => self.visible_containers().len(),
+            Tab::Containers => self.visible_container_rows().len(),
             Tab::Space => 0,
         }
     }
 
     /// Images matching the active filter, in display order.
     pub fn visible_images(&self) -> Vec<&ImageInfo> {
-        let q = self.filter.to_lowercase();
+        let normalized_filter = self.filter.to_lowercase();
+        let tokens: Vec<_> = normalized_filter.split_whitespace().collect();
         self.images
             .iter()
-            .filter(|i| {
-                q.is_empty()
-                    || i.short_name().to_lowercase().contains(&q)
-                    || i.display_name().to_lowercase().contains(&q)
+            .filter(|image| {
+                let searchable = format!(
+                    "{} {} {}",
+                    image.short_name(),
+                    image.display_name(),
+                    image.source_short()
+                );
+                tokens.iter().all(|token| match *token {
+                    "is:update" => matches!(
+                        self.image_update(image).map(|info| &info.status),
+                        Some(UpdateStatus::UpdateAvailable)
+                    ),
+                    "is:local" => matches!(
+                        self.image_update(image).map(|info| &info.status),
+                        Some(UpdateStatus::LocalOnly)
+                    ),
+                    "is:unknown" => matches!(
+                        self.image_update(image).map(|info| &info.status),
+                        Some(UpdateStatus::ComparisonUnavailable)
+                    ),
+                    "is:error" => matches!(
+                        self.image_update(image).map(|info| &info.status),
+                        Some(UpdateStatus::Error(_))
+                    ),
+                    "is:deferred" => image
+                        .primary_reference()
+                        .is_some_and(|reference| self.state.is_deferred(&reference)),
+                    query if query.starts_with("is:") => false,
+                    query => fuzzy_score(query, &searchable).is_some(),
+                })
             })
             .collect()
     }
 
     /// Containers matching the active filter, in display order.
     pub fn visible_containers(&self) -> Vec<&ContainerInfo> {
-        let q = self.filter.to_lowercase();
-        self.containers
+        let normalized_filter = self.filter.to_lowercase();
+        let tokens: Vec<_> = normalized_filter.split_whitespace().collect();
+        let mut visible: Vec<_> = self
+            .containers
             .iter()
-            .filter(|c| {
-                q.is_empty()
-                    || c.name.to_lowercase().contains(&q)
-                    || c.image.to_lowercase().contains(&q)
+            .filter(|container| {
+                let searchable = format!(
+                    "{} {} {} {}",
+                    container.name,
+                    container.image,
+                    container.compose_project.as_deref().unwrap_or_default(),
+                    container.compose_service.as_deref().unwrap_or_default()
+                );
+                tokens.iter().all(|token| match *token {
+                    "is:running" => container.is_running(),
+                    "is:stopped" => !container.is_running() && container.state != "paused",
+                    "is:paused" => container.state == "paused",
+                    "is:update" => matches!(
+                        self.container_update(container).map(|info| &info.status),
+                        Some(UpdateStatus::UpdateAvailable)
+                    ),
+                    "is:compose" => container.compose_project.is_some(),
+                    "is:auto" => container.auto_apply,
+                    "is:disabled" => !container.updates_enabled,
+                    "is:error" => matches!(
+                        self.container_update(container).map(|info| &info.status),
+                        Some(UpdateStatus::Error(_))
+                    ),
+                    query if query.starts_with("is:") => false,
+                    query => fuzzy_score(query, &searchable).is_some(),
+                })
             })
-            .collect()
+            .collect();
+        visible.sort_by(
+            |left, right| match (&left.compose_project, &right.compose_project) {
+                (Some(left), Some(right)) => left.to_lowercase().cmp(&right.to_lowercase()),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            },
+        );
+        visible
+    }
+
+    pub fn visible_container_rows(&self) -> Vec<ContainerRow<'_>> {
+        let containers = self.visible_containers();
+        let mut rows = Vec::with_capacity(containers.len());
+        let mut index = 0;
+        while index < containers.len() {
+            let container = containers[index];
+            let Some(project) = container.compose_project.as_deref() else {
+                rows.push(ContainerRow::Container(container));
+                index += 1;
+                continue;
+            };
+            let end = containers[index..]
+                .iter()
+                .position(|candidate| candidate.compose_project.as_deref() != Some(project))
+                .map_or(containers.len(), |offset| index + offset);
+            let collapsed = self.collapsed_projects.contains(project);
+            rows.push(ContainerRow::Project {
+                name: project,
+                count: end - index,
+                collapsed,
+            });
+            if !collapsed {
+                rows.extend(
+                    containers[index..end]
+                        .iter()
+                        .map(|container| ContainerRow::Container(container)),
+                );
+            }
+            index = end;
+        }
+        rows
     }
 
     fn selected_image(&self) -> Option<ImageInfo> {
@@ -1074,10 +1309,17 @@ impl App {
     }
 
     fn selected_container(&self) -> Option<ContainerInfo> {
-        self.visible_containers()
-            .into_iter()
-            .nth(self.selected)
-            .cloned()
+        match self.visible_container_rows().get(self.selected) {
+            Some(ContainerRow::Container(container)) => Some((*container).clone()),
+            _ => None,
+        }
+    }
+
+    fn selected_project(&self) -> Option<String> {
+        match self.visible_container_rows().get(self.selected) {
+            Some(ContainerRow::Project { name, .. }) => Some((*name).to_string()),
+            _ => None,
+        }
     }
 
     /// The image reference for the current selection, if applicable.
@@ -1101,6 +1343,9 @@ impl App {
             }
             Tab::Containers => {
                 let c = self.selected_container()?;
+                if !c.updates_enabled {
+                    return None;
+                }
                 Some((c.image_id.clone(), c.image.clone()))
             }
             Tab::Space => None,
@@ -1114,6 +1359,7 @@ impl App {
             AppEvent::Input(CEvent::Mouse(mouse)) => self.handle_mouse(mouse),
             AppEvent::Input(_) => {}
             AppEvent::Tick => {
+                self.reload_config_if_changed();
                 // Refresh stats for visible running containers on the Containers tab.
                 if self.tab == Tab::Containers && self.overlay == Overlay::None {
                     self.spawn_stats_refresh();
@@ -1125,8 +1371,11 @@ impl App {
                     self.last_state_save = Instant::now();
                 }
             }
-            AppEvent::UpdateResult(key, reference, info) => {
-                if info.status == UpdateStatus::UpdateAvailable {
+            AppEvent::UpdateResult(host_generation, key, reference, info) => {
+                if host_generation.is_some_and(|generation| generation != self.host_generation) {
+                    return Ok(());
+                }
+                if host_generation.is_some() && info.status == UpdateStatus::UpdateAvailable {
                     let detail = info
                         .transition()
                         .map(|t| format!(": {t}"))
@@ -1146,7 +1395,12 @@ impl App {
                 }
                 self.updates.insert(key, info);
             }
-            AppEvent::Reloaded(data) => {
+            AppEvent::Reloaded(host_generation, reload_generation, data) => {
+                if host_generation != self.host_generation
+                    || reload_generation != self.reload_generation
+                {
+                    return Ok(());
+                }
                 self.images = data.images;
                 self.containers = data.containers;
                 self.usage = Some(data.usage);
@@ -1168,47 +1422,115 @@ impl App {
                     self.start_full_check();
                 }
             }
-            AppEvent::Logs(lines) => {
-                self.overlay_view = lines.into_iter().map(Line::from).collect();
+            AppEvent::RequestReload(host_generation) => {
+                if host_generation == self.host_generation {
+                    self.spawn_reload();
+                }
+            }
+            AppEvent::Logs(host_generation, request_generation, lines) => {
+                if host_generation != self.host_generation
+                    || request_generation != self.request_generation
+                {
+                    return Ok(());
+                }
+                self.log_lines = lines;
+                self.refresh_log_view();
                 // usize::MAX means "bottom"; the renderer clamps it to a full last page.
                 self.overlay_scroll.set(usize::MAX);
                 self.overlay = Overlay::Logs;
                 self.status_message = self.overlay_title.clone();
             }
-            AppEvent::Changelog(title, releases) => {
+            AppEvent::LogLine(host_generation, request_generation, line) => {
+                if host_generation == self.host_generation
+                    && request_generation == self.request_generation
+                {
+                    self.log_lines.push(line);
+                    if self.log_lines.len() > 10_000 {
+                        let excess = self.log_lines.len() - 10_000;
+                        self.log_lines.drain(0..excess);
+                    }
+                    self.refresh_log_view();
+                    self.overlay_scroll.set(usize::MAX);
+                }
+            }
+            AppEvent::LogFollowEnded(host_generation, request_generation, error) => {
+                if host_generation == self.host_generation
+                    && request_generation == self.request_generation
+                {
+                    self.log_follow = false;
+                    self.log_cancel = None;
+                    if let Some(error) = error {
+                        self.status_message = format!("log follow ended: {error}");
+                    }
+                }
+            }
+            AppEvent::Changelog(host_generation, request_generation, title, releases) => {
+                if host_generation != self.host_generation
+                    || request_generation != self.request_generation
+                {
+                    return Ok(());
+                }
                 self.overlay_title = title;
                 self.overlay_view = self.changelog_lines(&releases);
                 self.overlay_scroll.set(0);
                 self.overlay = Overlay::Changelog;
             }
-            AppEvent::Stats(id, stats) => {
-                self.stats.insert(id, stats);
+            AppEvent::Stats(host_generation, id, stats) => {
+                if host_generation == self.host_generation {
+                    self.stats.insert(id, stats);
+                }
             }
-            AppEvent::HostConnected(index, client) => {
+            AppEvent::HostConnected(host_switch_generation, index, client) => {
+                if host_switch_generation != self.host_switch_generation {
+                    return Ok(());
+                }
+                if let Some(cancel) = self.operation_cancel.take() {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.host_generation = self.host_generation.wrapping_add(1);
+                self.apply_generation = self.apply_generation.wrapping_add(1);
                 self.client = client;
                 self.host_index = index;
                 self.stats.clear();
                 self.filter.clear();
                 self.filter_active = false;
                 self.selected = 0;
+                self.apply_queue.clear();
+                self.abort_update_checks();
+                self.apply = None;
+                self.prune = None;
                 self.pending_startup_check = self.config.check_on_start;
                 self.status_message = format!("host: {}", self.hosts[index].0);
                 self.spawn_reload();
             }
-            AppEvent::ContainerDetails(title, pairs) => {
+            AppEvent::HostConnectFailed(host_switch_generation, message) => {
+                if host_switch_generation == self.host_switch_generation {
+                    self.status_message = message;
+                }
+            }
+            AppEvent::ContainerDetails(host_generation, request_generation, title, pairs) => {
+                if host_generation != self.host_generation
+                    || request_generation != self.request_generation
+                {
+                    return Ok(());
+                }
                 self.overlay_title = title;
                 self.overlay_view = self.detail_lines(&pairs);
                 self.overlay_scroll.set(0);
                 self.overlay = Overlay::ContainerInfo;
                 self.status_message = self.overlay_title.clone();
             }
-            AppEvent::Apply(progress) => {
+            AppEvent::Apply(apply_generation, progress) => {
+                if apply_generation != self.apply_generation {
+                    return Ok(());
+                }
                 let mut finished = false;
                 if let Some(a) = self.apply.as_mut() {
                     a.apply(progress);
                     finished = a.finished;
                 }
                 if finished {
+                    self.operation_cancel = None;
                     // Refresh, then continue any queued batch updates.
                     self.spawn_reload();
                     if !self.apply_queue.is_empty() {
@@ -1216,7 +1538,10 @@ impl App {
                     }
                 }
             }
-            AppEvent::Prune(event) => {
+            AppEvent::Prune(operation_generation, event) => {
+                if operation_generation != self.apply_generation {
+                    return Ok(());
+                }
                 if let Some(p) = self.prune.as_mut() {
                     match event {
                         PruneEvent::Start(i) => {
@@ -1238,8 +1563,14 @@ impl App {
                             }
                             p.failures += 1;
                         }
+                        PruneEvent::Cancelled => {
+                            p.finished = true;
+                            self.status_message = "prune cancelled".to_string();
+                            self.operation_cancel = None;
+                        }
                         PruneEvent::Finished => {
                             p.finished = true;
+                            self.operation_cancel = None;
                             self.spawn_reload();
                         }
                     }
@@ -1250,6 +1581,42 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn reload_config_if_changed(&mut self) {
+        let modified = Config::modified_time();
+        if modified.is_none() || modified == self.config_modified {
+            return;
+        }
+        self.config_modified = modified;
+        match Config::load() {
+            Ok(config) => {
+                let active_name = self.host_name().to_string();
+                let active_endpoint = self.hosts[self.host_index].1.clone();
+                let mut hosts = vec![("local".to_string(), None)];
+                hosts.extend(
+                    config
+                        .hosts
+                        .iter()
+                        .map(|host| (host.name.clone(), Some(host.endpoint.clone()))),
+                );
+                let active_index = hosts.iter().position(|(name, _)| name == &active_name);
+                let next_index = active_index.unwrap_or(0);
+                let reconnect = active_index.is_none() || hosts[next_index].1 != active_endpoint;
+                self.host_index = next_index;
+                self.hosts = hosts;
+                self.theme = Theme::by_name(&config.theme);
+                self.config = config;
+                if reconnect {
+                    self.connect_host(next_index);
+                } else {
+                    self.status_message = "configuration reloaded".to_string();
+                }
+            }
+            Err(error) => {
+                self.status_message = format!("config reload failed: {error}");
+            }
+        }
     }
 
     async fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -1324,6 +1691,7 @@ impl App {
             }
             (KeyCode::Char('u'), _) => self.check_selected_update(),
             (KeyCode::Char('U'), _) => self.check_all_updates(),
+            (KeyCode::Char('c'), _) => self.cancel_update_checks(),
             (KeyCode::Enter, _) => self.open_details(),
             (KeyCode::Char('a'), _) => match self.tab {
                 Tab::Images => self.pull_selected_image(),
@@ -1331,7 +1699,7 @@ impl App {
             },
             (KeyCode::Char('A'), _) => self.apply_all_updates(),
             (KeyCode::Char('i'), _) => self.open_container_info(),
-            (KeyCode::Char('h'), _) => self.next_host(),
+            (KeyCode::Char('h'), _) => self.open_host_picker(),
             (KeyCode::Char('/'), _) if self.tab != Tab::Space => {
                 self.filter_active = true;
                 self.selected = 0;
@@ -1340,6 +1708,16 @@ impl App {
             (KeyCode::Char('w'), _) => self.open_changelog(),
             (KeyCode::Char('s'), _) => self.toggle_start_stop(),
             (KeyCode::Char('R'), _) => self.restart_selected(),
+            (KeyCode::Char('P'), _) => self.toggle_pause(),
+            (KeyCode::Char('E'), _) => self.open_exec_shell(),
+            (KeyCode::Char('e'), _) => self.prompt_exec_command(),
+            (KeyCode::Char('B'), _) => self.attach_selected(),
+            (KeyCode::Char('M'), _) => self.open_compose_commands(),
+            (KeyCode::Char('t'), _) => self.tag_selected_image(),
+            (KeyCode::Char('v'), _) => self.push_selected_image(),
+            (KeyCode::Char('C'), _) => self.copy_selected_reference(),
+            (KeyCode::Char('K'), _) => self.confirm_kill_selected(),
+            (KeyCode::Char('N'), _) => self.rename_selected(),
             (KeyCode::Char('x'), _) => self.confirm_remove_selected(),
             (KeyCode::Char('d'), _) => self.defer_selected(),
             (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
@@ -1406,29 +1784,74 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('q') => self.overlay = Overlay::None,
                 _ => {}
             },
-            Overlay::Logs | Overlay::Changelog | Overlay::Help | Overlay::ContainerInfo => {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => {
-                        self.overlay = Overlay::None;
-                        self.overlay_view.clear();
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(1));
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(1));
-                    }
-                    KeyCode::PageDown => {
-                        self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(10));
-                    }
-                    KeyCode::PageUp => {
-                        self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(10));
-                    }
-                    KeyCode::Home | KeyCode::Char('g') => self.set_overlay_scroll(0),
-                    KeyCode::End | KeyCode::Char('G') => self.set_overlay_scroll(usize::MAX),
-                    _ => {}
+            Overlay::HostPicker => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.overlay = Overlay::None,
+                KeyCode::Down | KeyCode::Char('j') if !self.hosts.is_empty() => {
+                    self.host_picker_index = (self.host_picker_index + 1).min(self.hosts.len() - 1);
+                    self.refresh_host_picker_view();
                 }
-            }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.host_picker_index = self.host_picker_index.saturating_sub(1);
+                    self.refresh_host_picker_view();
+                }
+                KeyCode::Enter => {
+                    let index = self.host_picker_index;
+                    self.overlay = Overlay::None;
+                    self.connect_host(index);
+                }
+                _ => {}
+            },
+            Overlay::Logs => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.stop_log_follow();
+                    self.overlay = Overlay::None;
+                    self.overlay_view.clear();
+                }
+                KeyCode::Char('f') => self.toggle_log_follow(),
+                KeyCode::Char('t') => self.toggle_log_timestamps(),
+                KeyCode::Char('/') => {
+                    self.input_buffer = self.log_query.clone();
+                    self.input_prompt = "Search logs".to_string();
+                    self.input_purpose = Some(InputPurpose::LogSearch);
+                    self.overlay = Overlay::Input;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(1));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(1));
+                }
+                KeyCode::PageDown => {
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(10));
+                }
+                KeyCode::PageUp => {
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(10));
+                }
+                KeyCode::Home | KeyCode::Char('g') => self.set_overlay_scroll(0),
+                KeyCode::End | KeyCode::Char('G') => self.set_overlay_scroll(usize::MAX),
+                _ => {}
+            },
+            Overlay::Changelog | Overlay::Help | Overlay::ContainerInfo => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.overlay = Overlay::None;
+                    self.overlay_view.clear();
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(1));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(1));
+                }
+                KeyCode::PageDown => {
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_add(10));
+                }
+                KeyCode::PageUp => {
+                    self.set_overlay_scroll(self.overlay_scroll.get().saturating_sub(10));
+                }
+                KeyCode::Home | KeyCode::Char('g') => self.set_overlay_scroll(0),
+                KeyCode::End | KeyCode::Char('G') => self.set_overlay_scroll(usize::MAX),
+                _ => {}
+            },
             Overlay::UpdateDetails => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                     self.overlay = Overlay::None;
@@ -1446,8 +1869,13 @@ impl App {
             },
             Overlay::Input => match key.code {
                 KeyCode::Esc => {
+                    let was_log_search = self.input_purpose == Some(InputPurpose::LogSearch);
                     self.input_purpose = None;
-                    self.overlay = Overlay::None;
+                    self.overlay = if was_log_search {
+                        Overlay::Logs
+                    } else {
+                        Overlay::None
+                    };
                 }
                 KeyCode::Enter => self.commit_input(),
                 KeyCode::Backspace => {
@@ -1459,16 +1887,26 @@ impl App {
                 _ => {}
             },
             Overlay::ApplyProgress => {
-                // Only allow dismissing once the operation has finished.
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
-                    && self.apply.as_ref().map(|a| a.finished).unwrap_or(true)
-                {
+                let finished = self.apply.as_ref().map(|a| a.finished).unwrap_or(true);
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('c')) && !finished {
+                    if let Some(cancel) = &self.operation_cancel {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.apply_queue.clear();
+                        self.status_message = "cancellation requested…".to_string();
+                    }
+                } else if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) && finished {
                     self.overlay = Overlay::None;
                 }
             }
             Overlay::PruneProgress => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter)
-                    && self.prune.as_ref().map(|p| p.finished).unwrap_or(true)
+                let finished = self.prune.as_ref().map(|p| p.finished).unwrap_or(true);
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('c')) && !finished {
+                    if let Some(cancel) = &self.operation_cancel {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.status_message = "prune cancellation requested…".to_string();
+                    }
+                } else if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter)
+                    && finished
                 {
                     self.overlay = Overlay::None;
                 }
@@ -1511,6 +1949,9 @@ impl App {
 
     // ── Mouse ──────────────────────────────────────────────────────────────
     fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if !self.mouse_enabled {
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let hit = self
@@ -1565,7 +2006,11 @@ impl App {
     fn overlay_is_scrollable(&self) -> bool {
         matches!(
             self.overlay,
-            Overlay::Logs | Overlay::Changelog | Overlay::Help | Overlay::ContainerInfo
+            Overlay::Logs
+                | Overlay::Changelog
+                | Overlay::Help
+                | Overlay::ContainerInfo
+                | Overlay::HostPicker
         )
     }
 
@@ -1601,9 +2046,12 @@ impl App {
                     self.selected = 0;
                 }
             }
-            UiAction::NextHost => self.next_host(),
+            UiAction::NextHost => self.open_host_picker(),
             UiAction::StartStop => self.toggle_start_stop(),
             UiAction::Restart => self.restart_selected(),
+            UiAction::Pause => self.toggle_pause(),
+            UiAction::Kill => self.confirm_kill_selected(),
+            UiAction::Rename => self.rename_selected(),
             UiAction::Logs => self.open_logs(),
             UiAction::Changelog => self.open_changelog(),
             UiAction::Remove => self.confirm_remove_selected(),
@@ -1672,6 +2120,13 @@ impl App {
 
     /// Open the update-details overlay for the selection, if there is one.
     fn open_details(&mut self) {
+        if let Some(project) = self.selected_project() {
+            if !self.collapsed_projects.remove(&project) {
+                self.collapsed_projects.insert(project);
+            }
+            self.clamp_selection();
+            return;
+        }
         if self.tab != Tab::Space && self.selected_image_ref().is_some() {
             self.overlay = Overlay::UpdateDetails;
         }
@@ -1830,7 +2285,9 @@ impl App {
         if let Some(id) = keep {
             let pos = match self.tab {
                 Tab::Images => self.visible_images().iter().position(|i| i.id == id),
-                Tab::Containers => self.visible_containers().iter().position(|c| c.id == id),
+                Tab::Containers => self.visible_container_rows().iter().position(
+                    |row| matches!(row, ContainerRow::Container(container) if container.id == id),
+                ),
                 Tab::Space => None,
             };
             self.selected = pos.unwrap_or(0);
@@ -1850,8 +2307,10 @@ impl App {
         let next = Theme::next(self.theme.name);
         self.theme = Theme::by_name(next);
         self.config.theme = next.to_string();
-        let _ = self.config.save();
-        self.status_message = format!("theme: {next}");
+        self.status_message = match self.config.save() {
+            Ok(()) => format!("theme: {next}"),
+            Err(error) => format!("theme changed, but config save failed: {error}"),
+        };
     }
 
     /// Toggle mouse capture. With capture off, the terminal handles the mouse so
@@ -1869,11 +2328,14 @@ impl App {
         }
     }
 
-    fn spawn_reload(&self) {
+    fn spawn_reload(&mut self) {
+        self.reload_generation = self.reload_generation.wrapping_add(1);
+        let reload_generation = self.reload_generation;
+        let host_generation = self.host_generation;
         let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            reload_into(&client, &tx).await;
+            reload_into(&client, &tx, host_generation, reload_generation).await;
         });
     }
 
@@ -1891,16 +2353,43 @@ impl App {
         }
         let client = self.client.clone();
         let tx = self.tx.clone();
+        let host_generation = self.host_generation;
         tokio::spawn(async move {
             for id in ids {
                 if let Ok(stats) = client.stats_once(&id).await {
-                    let _ = tx.send(AppEvent::Stats(id, stats));
+                    let _ = tx.send(AppEvent::Stats(host_generation, id, stats));
                 }
             }
         });
     }
 
     fn check_selected_update(&mut self) {
+        if let Some(project) = self.selected_project() {
+            let targets: Vec<(String, String)> = self
+                .visible_containers()
+                .into_iter()
+                .filter(|container| {
+                    container.compose_project.as_deref() == Some(project.as_str())
+                        && container.updates_enabled
+                })
+                .map(|container| (container.image_id.clone(), container.image.clone()))
+                .collect();
+            self.status_message = format!("checking {} images in {project}…", targets.len());
+            for (local, registry) in targets {
+                let key = update_cache_key(self.host_name(), &registry, &local);
+                self.updates
+                    .insert(key, UpdateInfo::from_status(UpdateStatus::Checking));
+                self.spawn_update_check(local, registry);
+            }
+            return;
+        }
+        if self
+            .selected_container()
+            .is_some_and(|container| !container.updates_enabled)
+        {
+            self.status_message = "updates disabled by dockersmith.enable=false".to_string();
+            return;
+        }
         if let Some((local, registry)) = self.selected_check_target() {
             let key = update_cache_key(self.host_name(), &registry, &local);
             self.updates
@@ -1919,6 +2408,7 @@ impl App {
             Tab::Containers => self
                 .containers
                 .iter()
+                .filter(|container| container.updates_enabled)
                 .map(|c| (c.image_id.clone(), c.image.clone()))
                 .collect(),
             Tab::Space => return,
@@ -1938,18 +2428,55 @@ impl App {
         }
     }
 
-    fn spawn_update_check(&self, local: String, registry: String) {
+    fn spawn_update_check(&mut self, local: String, registry: String) {
+        self.update_tasks.retain(|task| !task.is_finished());
         let client = self.client.clone();
         let tx = self.tx.clone();
         let key = update_cache_key(self.host_name(), &registry, &local);
+        let host_generation = self.host_generation;
         let update_limit = self.update_limit.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let Ok(_permit) = update_limit.acquire_owned().await else {
                 return;
             };
             let info = client.check_update_detailed(&local, &registry).await;
-            let _ = tx.send(AppEvent::UpdateResult(key, registry, info));
+            let _ = tx.send(AppEvent::UpdateResult(
+                Some(host_generation),
+                key,
+                registry,
+                info,
+            ));
         });
+        self.update_tasks.push(task.abort_handle());
+    }
+
+    fn abort_update_checks(&mut self) {
+        for task in self.update_tasks.drain(..) {
+            task.abort();
+        }
+    }
+
+    fn cancel_update_checks(&mut self) {
+        self.update_tasks.retain(|task| !task.is_finished());
+        if self.update_tasks.is_empty() {
+            self.status_message = "no manual update checks are running".to_string();
+        } else {
+            self.abort_update_checks();
+            let checking: Vec<String> = self
+                .updates
+                .iter()
+                .filter(|(_, info)| info.status == UpdateStatus::Checking)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in checking {
+                if let Some(cached) = self.state.update_cache.get(&key).cloned() {
+                    self.updates.insert(key, cached);
+                } else {
+                    self.updates.remove(&key);
+                }
+            }
+            self.status_message = "manual update checks cancelled".to_string();
+        }
     }
 
     fn apply_selected_update(&mut self) {
@@ -1970,8 +2497,8 @@ impl App {
             return;
         }
         let queue: Vec<(String, String)> = self
-            .containers
-            .iter()
+            .visible_containers()
+            .into_iter()
             .filter(|c| {
                 matches!(
                     self.container_update(c).map(|u| &u.status),
@@ -1984,9 +2511,7 @@ impl App {
             self.status_message = "no containers have an available update".to_string();
             return;
         }
-        let n = queue.len();
-        self.apply_queue = queue;
-        self.overlay = Overlay::Confirm(ConfirmAction::ApplyAll(n));
+        self.overlay = Overlay::Confirm(ConfirmAction::ApplyAll(queue));
     }
 
     /// Start the next queued container update, if any.
@@ -1995,6 +2520,8 @@ impl App {
             return;
         }
         let (id, image) = self.apply_queue.remove(0);
+        self.apply_generation = self.apply_generation.wrapping_add(1);
+        let apply_generation = self.apply_generation;
         let remaining = self.apply_queue.len();
         let title = if remaining > 0 {
             format!("Updating {image} ({remaining} more queued)")
@@ -2005,10 +2532,13 @@ impl App {
         self.overlay = Overlay::ApplyProgress;
         let client = self.client.clone();
         let tx = self.tx.clone();
+        let health_timeout = std::time::Duration::from_secs(self.config.health_timeout_seconds);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.operation_cancel = Some(cancel.clone());
         tokio::spawn(async move {
             let _ = client
-                .apply_update(&id, &image, move |p| {
-                    let _ = tx.send(AppEvent::Apply(p));
+                .apply_update(&id, &image, health_timeout, &cancel, move |p| {
+                    let _ = tx.send(AppEvent::Apply(apply_generation, p));
                 })
                 .await;
         });
@@ -2025,50 +2555,246 @@ impl App {
         };
         let client = self.client.clone();
         let tx = self.tx.clone();
-        self.status_message = format!("pulling {reference}…");
+        self.apply_generation = self.apply_generation.wrapping_add(1);
+        let apply_generation = self.apply_generation;
+        self.apply = Some(ApplyState::new(format!("Pulling {reference}")));
+        self.overlay = Overlay::ApplyProgress;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.operation_cancel = Some(cancel.clone());
         tokio::spawn(async move {
-            let msg = match client.pull_image(&reference, |_| {}).await {
-                Ok(_) => format!("pulled {reference}"),
-                Err(e) => format!("pull error: {e}"),
+            let _ = tx.send(AppEvent::Apply(
+                apply_generation,
+                ApplyProgress::Stage(ApplyStage::Pull, StageState::Start),
+            ));
+            let progress_tx = tx.clone();
+            let result = client
+                .pull_image(&reference, &cancel, move |line| {
+                    let _ = progress_tx
+                        .send(AppEvent::Apply(apply_generation, ApplyProgress::Log(line)));
+                })
+                .await;
+            let stage_state = match result {
+                Ok(()) => StageState::Done,
+                Err(error) => StageState::Failed(error.to_string()),
             };
-            let _ = tx.send(AppEvent::Message(msg));
-            reload_into(&client, &tx).await;
+            let _ = tx.send(AppEvent::Apply(
+                apply_generation,
+                ApplyProgress::Stage(ApplyStage::Pull, stage_state.clone()),
+            ));
+            let _ = tx.send(AppEvent::Apply(
+                apply_generation,
+                ApplyProgress::Stage(ApplyStage::Done, stage_state),
+            ));
         });
+    }
+
+    fn tag_selected_image(&mut self) {
+        if self.tab != Tab::Images {
+            self.status_message = "tag is available on the Images tab".to_string();
+            return;
+        }
+        let Some(image) = self.selected_image() else {
+            return;
+        };
+        self.input_buffer = image.primary_reference().unwrap_or_default();
+        self.input_prompt = "New image reference".to_string();
+        self.input_purpose = Some(InputPurpose::TagImage(image.id.clone()));
+        self.overlay = Overlay::Input;
+    }
+
+    fn push_selected_image(&mut self) {
+        if self.tab != Tab::Images {
+            self.status_message = "push is available on the Images tab".to_string();
+            return;
+        }
+        let Some(reference) = self
+            .selected_image()
+            .and_then(|image| image.primary_reference())
+        else {
+            self.status_message = "image has no pushable reference".to_string();
+            return;
+        };
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.apply_generation = self.apply_generation.wrapping_add(1);
+        let apply_generation = self.apply_generation;
+        self.apply = Some(ApplyState::new(format!("Pushing {reference}")));
+        self.overlay = Overlay::ApplyProgress;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.operation_cancel = Some(cancel.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(AppEvent::Apply(
+                apply_generation,
+                ApplyProgress::Stage(ApplyStage::Pull, StageState::Start),
+            ));
+            let progress_tx = tx.clone();
+            let result = client
+                .push_image(&reference, &cancel, move |line| {
+                    let _ = progress_tx
+                        .send(AppEvent::Apply(apply_generation, ApplyProgress::Log(line)));
+                })
+                .await;
+            let state = match result {
+                Ok(()) => StageState::Done,
+                Err(error) => StageState::Failed(error.to_string()),
+            };
+            let _ = tx.send(AppEvent::Apply(
+                apply_generation,
+                ApplyProgress::Stage(ApplyStage::Pull, state.clone()),
+            ));
+            let _ = tx.send(AppEvent::Apply(
+                apply_generation,
+                ApplyProgress::Stage(ApplyStage::Done, state),
+            ));
+        });
+    }
+
+    fn copy_selected_reference(&mut self) {
+        if self.tab != Tab::Images {
+            self.status_message = "copy reference is available on the Images tab".to_string();
+            return;
+        }
+        let Some(reference) = self
+            .selected_image()
+            .and_then(|image| image.primary_reference())
+        else {
+            return;
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(reference.as_bytes());
+        print!("\x1b]52;c;{encoded}\x07");
+        let _ = io::stdout().flush();
+        self.status_message = format!("copied {reference}");
     }
 
     /// Open the container details (inspect) overlay for the selection.
     fn open_container_info(&mut self) {
-        if self.tab != Tab::Containers {
-            self.status_message = "container info is on the Containers tab".to_string();
-            return;
-        }
-        if let Some(c) = self.selected_container() {
-            let client = self.client.clone();
-            let tx = self.tx.clone();
-            let id = c.id.clone();
-            let title = format!("container: {}", c.name);
-            self.status_message = "inspecting…".to_string();
-            tokio::spawn(async move {
-                match client.container_details(&id).await {
-                    Ok(pairs) => {
-                        let _ = tx.send(AppEvent::ContainerDetails(title, pairs));
+        match self.tab {
+            Tab::Images => {
+                let Some(image) = self.selected_image() else {
+                    return;
+                };
+                self.request_generation = self.request_generation.wrapping_add(1);
+                let request_generation = self.request_generation;
+                let host_generation = self.host_generation;
+                let client = self.client.clone();
+                let tx = self.tx.clone();
+                let title = format!("image: {}", image.short_name());
+                let id = image.id;
+                self.status_message = "inspecting image…".to_string();
+                tokio::spawn(async move {
+                    match client.image_details(&id).await {
+                        Ok(pairs) => {
+                            let _ = tx.send(AppEvent::ContainerDetails(
+                                host_generation,
+                                request_generation,
+                                title,
+                                pairs,
+                            ));
+                        }
+                        Err(error) => {
+                            let _ =
+                                tx.send(AppEvent::Message(format!("image inspect error: {error}")));
+                        }
                     }
-                    Err(e) => {
-                        let _ = tx.send(AppEvent::Message(format!("inspect error: {e}")));
+                });
+            }
+            Tab::Containers => {
+                let Some(c) = self.selected_container() else {
+                    return;
+                };
+                let client = self.client.clone();
+                let tx = self.tx.clone();
+                let id = c.id.clone();
+                let stats = self.stats.get(&c.id).cloned();
+                let title = format!("container: {}", c.name);
+                self.request_generation = self.request_generation.wrapping_add(1);
+                let request_generation = self.request_generation;
+                let host_generation = self.host_generation;
+                self.status_message = "inspecting…".to_string();
+                tokio::spawn(async move {
+                    match client.container_details(&id).await {
+                        Ok(mut pairs) => {
+                            if let Some(stats) = stats {
+                                pairs.push((
+                                    "network".to_string(),
+                                    format!(
+                                        "RX {} / TX {}",
+                                        crate::util::format_bytes(stats.network_rx),
+                                        crate::util::format_bytes(stats.network_tx)
+                                    ),
+                                ));
+                                pairs.push((
+                                    "block I/O".to_string(),
+                                    format!(
+                                        "read {} / write {}",
+                                        crate::util::format_bytes(stats.block_read),
+                                        crate::util::format_bytes(stats.block_write)
+                                    ),
+                                ));
+                            }
+                            let _ = tx.send(AppEvent::ContainerDetails(
+                                host_generation,
+                                request_generation,
+                                title,
+                                pairs,
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Message(format!("inspect error: {e}")));
+                        }
                     }
-                }
-            });
+                });
+            }
+            Tab::Space => {
+                self.status_message = "select an image or container to inspect".to_string();
+            }
         }
     }
 
-    /// Cycle to the next configured host and reconnect.
-    fn next_host(&mut self) {
-        if self.hosts.len() < 2 {
-            self.status_message = "no other hosts configured".to_string();
+    fn open_host_picker(&mut self) {
+        self.host_picker_index = self.host_index;
+        self.overlay_title = "Docker hosts".to_string();
+        self.refresh_host_picker_view();
+        self.overlay_scroll.set(0);
+        self.overlay = Overlay::HostPicker;
+    }
+
+    fn refresh_host_picker_view(&mut self) {
+        self.overlay_view = self
+            .hosts
+            .iter()
+            .enumerate()
+            .map(|(index, (name, endpoint))| {
+                let selected = if index == self.host_picker_index {
+                    ">"
+                } else {
+                    " "
+                };
+                let active = if index == self.host_index {
+                    "active"
+                } else {
+                    ""
+                };
+                let checked = self
+                    .state
+                    .last_check_for(name)
+                    .map(crate::util::format_relative)
+                    .unwrap_or_else(|| "never checked".to_string());
+                Line::from(format!(
+                    "{selected} {name:<18} {active:<7} {checked:<14} {}",
+                    endpoint.as_deref().unwrap_or("local socket")
+                ))
+            })
+            .collect();
+    }
+
+    fn connect_host(&mut self, index: usize) {
+        if index >= self.hosts.len() {
             return;
         }
-        let index = (self.host_index + 1) % self.hosts.len();
         let (name, endpoint) = self.hosts[index].clone();
+        self.host_switch_generation = self.host_switch_generation.wrapping_add(1);
+        let host_switch_generation = self.host_switch_generation;
         self.status_message = format!("connecting to {name}…");
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -2078,10 +2804,17 @@ impl App {
             };
             match result {
                 Ok(client) => {
-                    let _ = tx.send(AppEvent::HostConnected(index, client));
+                    let _ = tx.send(AppEvent::HostConnected(
+                        host_switch_generation,
+                        index,
+                        client,
+                    ));
                 }
                 Err(e) => {
-                    let _ = tx.send(AppEvent::Message(format!("host connect failed: {e}")));
+                    let _ = tx.send(AppEvent::HostConnectFailed(
+                        host_switch_generation,
+                        format!("host connect failed: {e}"),
+                    ));
                 }
             }
         });
@@ -2146,6 +2879,56 @@ impl App {
                 }
                 let _ = self.state.save();
             }
+            Some(InputPurpose::RenameContainer(id)) => {
+                if value.is_empty() || value.contains('/') {
+                    self.status_message =
+                        "container name must be non-empty and contain no `/`".to_string();
+                } else {
+                    let client = self.client.clone();
+                    let tx = self.tx.clone();
+                    let host_generation = self.host_generation;
+                    tokio::spawn(async move {
+                        let message = match client.rename_container(&id, &value).await {
+                            Ok(()) => format!("renamed container to {value}"),
+                            Err(error) => format!("rename error: {error}"),
+                        };
+                        let _ = tx.send(AppEvent::Message(message));
+                        let _ = tx.send(AppEvent::RequestReload(host_generation));
+                    });
+                }
+            }
+            Some(InputPurpose::LogSearch) => {
+                self.log_query = value;
+                self.refresh_log_view();
+                self.overlay_scroll.set(0);
+                self.overlay = Overlay::Logs;
+                return;
+            }
+            Some(InputPurpose::TagImage(id)) => {
+                if value.is_empty() {
+                    self.status_message = "target image reference cannot be empty".to_string();
+                } else {
+                    let client = self.client.clone();
+                    let tx = self.tx.clone();
+                    let host_generation = self.host_generation;
+                    tokio::spawn(async move {
+                        let message = match client.tag_image(&id, &value).await {
+                            Ok(()) => format!("tagged image as {value}"),
+                            Err(error) => format!("tag error: {error}"),
+                        };
+                        let _ = tx.send(AppEvent::Message(message));
+                        let _ = tx.send(AppEvent::RequestReload(host_generation));
+                    });
+                }
+            }
+            Some(InputPurpose::ExecCommand(id)) => {
+                if value.is_empty() {
+                    self.status_message = "command cannot be empty".to_string();
+                } else {
+                    self.stop_log_follow();
+                    self.terminal_requested = Some(TerminalRequest::Exec { id, command: value });
+                }
+            }
             None => {}
         }
         self.overlay = Overlay::None;
@@ -2156,6 +2939,7 @@ impl App {
         let targets: Vec<(String, String)> = self
             .containers
             .iter()
+            .filter(|container| container.updates_enabled)
             .map(|c| (c.image_id.clone(), c.image.clone()))
             .collect();
         if targets.is_empty() {
@@ -2182,19 +2966,105 @@ impl App {
             return;
         }
         if let Some(c) = self.selected_container() {
+            self.stop_log_follow();
             self.overlay_title = format!("logs: {}", c.name);
+            self.request_generation = self.request_generation.wrapping_add(1);
+            let request_generation = self.request_generation;
+            let host_generation = self.host_generation;
             let client = self.client.clone();
             let tx = self.tx.clone();
             let id = c.id.clone();
+            let timestamps = self.log_timestamps;
+            let tail = self.config.log_tail;
+            self.log_container = Some(id.clone());
+            self.log_query.clear();
+            self.log_lines.clear();
             self.status_message = "loading logs…".to_string();
             tokio::spawn(async move {
                 let lines = client
-                    .logs(&id, 200)
+                    .logs(&id, tail, timestamps)
                     .await
                     .unwrap_or_else(|e| vec![format!("error: {e}")]);
-                let _ = tx.send(AppEvent::Logs(lines));
+                let _ = tx.send(AppEvent::Logs(host_generation, request_generation, lines));
             });
         }
+    }
+
+    fn stop_log_follow(&mut self) {
+        if let Some(cancel) = self.log_cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.log_follow = false;
+    }
+
+    fn toggle_log_follow(&mut self) {
+        if self.log_follow {
+            self.stop_log_follow();
+            self.status_message = "log follow stopped".to_string();
+            return;
+        }
+        let Some(id) = self.log_container.clone() else {
+            return;
+        };
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        self.log_cancel = Some(cancel_tx);
+        self.log_follow = true;
+        self.status_message = "following logs; f stops, / searches".to_string();
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let host_generation = self.host_generation;
+        let request_generation = self.request_generation;
+        let timestamps = self.log_timestamps;
+        tokio::spawn(async move {
+            let line_tx = tx.clone();
+            let result = client
+                .follow_logs(
+                    &id,
+                    0,
+                    timestamps,
+                    move |line| {
+                        let _ = line_tx.send(AppEvent::LogLine(
+                            host_generation,
+                            request_generation,
+                            line,
+                        ));
+                    },
+                    cancel_rx,
+                )
+                .await;
+            let error = result.err().map(|error| error.to_string());
+            let _ = tx.send(AppEvent::LogFollowEnded(
+                host_generation,
+                request_generation,
+                error,
+            ));
+        });
+    }
+
+    fn toggle_log_timestamps(&mut self) {
+        let Some(id) = self.log_container.clone() else {
+            return;
+        };
+        self.stop_log_follow();
+        self.log_timestamps = !self.log_timestamps;
+        self.request_generation = self.request_generation.wrapping_add(1);
+        let request_generation = self.request_generation;
+        let host_generation = self.host_generation;
+        let timestamps = self.log_timestamps;
+        let tail = self.config.log_tail;
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.status_message = format!(
+            "log timestamps {}",
+            if timestamps { "enabled" } else { "disabled" }
+        );
+        tokio::spawn(async move {
+            let lines = client
+                .logs(&id, tail, timestamps)
+                .await
+                .unwrap_or_else(|error| vec![format!("error: {error}")]);
+            let _ = tx.send(AppEvent::Logs(host_generation, request_generation, lines));
+        });
     }
 
     fn open_changelog(&mut self) {
@@ -2207,13 +3077,21 @@ impl App {
             return;
         };
         let token = self.config.github_token.clone();
+        self.request_generation = self.request_generation.wrapping_add(1);
+        let request_generation = self.request_generation;
+        let host_generation = self.host_generation;
         let tx = self.tx.clone();
         let title = format!("changelog: {repo}");
         self.status_message = format!("fetching {repo} releases…");
         tokio::spawn(async move {
             match registry::fetch_releases(&repo, token.as_deref(), 5).await {
                 Ok(releases) => {
-                    let _ = tx.send(AppEvent::Changelog(title, releases));
+                    let _ = tx.send(AppEvent::Changelog(
+                        host_generation,
+                        request_generation,
+                        title,
+                        releases,
+                    ));
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Message(format!("changelog error: {e}")));
@@ -2232,6 +3110,7 @@ impl App {
             let id = c.id.clone();
             let name = c.name.clone();
             let running = c.is_running();
+            let host_generation = self.host_generation;
             self.status_message =
                 format!("{} {name}…", if running { "stopping" } else { "starting" });
             tokio::spawn(async move {
@@ -2245,7 +3124,7 @@ impl App {
                     Err(e) => format!("error: {e}"),
                 };
                 let _ = tx.send(AppEvent::Message(msg));
-                reload_into(&client, &tx).await;
+                let _ = tx.send(AppEvent::RequestReload(host_generation));
             });
         }
     }
@@ -2259,6 +3138,7 @@ impl App {
             let tx = self.tx.clone();
             let id = c.id.clone();
             let name = c.name.clone();
+            let host_generation = self.host_generation;
             self.status_message = format!("restarting {name}…");
             tokio::spawn(async move {
                 let msg = match client.restart_container(&id).await {
@@ -2266,9 +3146,135 @@ impl App {
                     Err(e) => format!("error: {e}"),
                 };
                 let _ = tx.send(AppEvent::Message(msg));
-                reload_into(&client, &tx).await;
+                let _ = tx.send(AppEvent::RequestReload(host_generation));
             });
         }
+    }
+
+    fn toggle_pause(&mut self) {
+        let Some(container) = self.selected_container() else {
+            self.status_message = "pause/resume is available on the Containers tab".to_string();
+            return;
+        };
+        let paused = container.state == "paused";
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let host_generation = self.host_generation;
+        let id = container.id;
+        let name = container.name;
+        self.status_message = format!("{} {name}…", if paused { "resuming" } else { "pausing" });
+        tokio::spawn(async move {
+            let result = if paused {
+                client.unpause_container(&id).await
+            } else {
+                client.pause_container(&id).await
+            };
+            let message = match result {
+                Ok(()) => format!("{} {name}", if paused { "resumed" } else { "paused" }),
+                Err(error) => format!("error: {error}"),
+            };
+            let _ = tx.send(AppEvent::Message(message));
+            let _ = tx.send(AppEvent::RequestReload(host_generation));
+        });
+    }
+
+    fn open_exec_shell(&mut self) {
+        if self.tab != Tab::Containers {
+            self.status_message = "shell is available on the Containers tab".to_string();
+            return;
+        }
+        let Some(container) = self.selected_container() else {
+            return;
+        };
+        self.stop_log_follow();
+        self.terminal_requested = Some(TerminalRequest::Shell(container.id.clone()));
+    }
+
+    fn prompt_exec_command(&mut self) {
+        if self.tab != Tab::Containers {
+            self.status_message = "exec is available on the Containers tab".to_string();
+            return;
+        }
+        let Some(container) = self.selected_container() else {
+            return;
+        };
+        self.input_buffer.clear();
+        self.input_prompt = format!("Command to run in {}", container.name);
+        self.input_purpose = Some(InputPurpose::ExecCommand(container.id));
+        self.overlay = Overlay::Input;
+    }
+
+    fn attach_selected(&mut self) {
+        if self.tab != Tab::Containers {
+            self.status_message = "attach is available on the Containers tab".to_string();
+            return;
+        }
+        let Some(container) = self.selected_container() else {
+            return;
+        };
+        self.stop_log_follow();
+        self.terminal_requested = Some(TerminalRequest::Attach(container.id));
+    }
+
+    fn open_compose_commands(&mut self) {
+        if self.tab != Tab::Containers {
+            self.status_message = "Compose actions are available on the Containers tab".to_string();
+            return;
+        }
+        if let Some(project) = self.selected_project() {
+            self.overlay_title = format!("Compose: {project}");
+            self.overlay_view = vec![
+                Line::from("Run from the Compose project directory:"),
+                Line::from(""),
+                Line::from(format!("docker compose -p {project} pull")),
+                Line::from(format!("docker compose -p {project} up -d")),
+                Line::from(""),
+                Line::from("These commands update every service in the selected project."),
+            ];
+            self.overlay_scroll.set(0);
+            self.overlay = Overlay::ContainerInfo;
+            return;
+        }
+        let Some(container) = self.selected_container() else {
+            self.status_message = "select a Compose project or container".to_string();
+            return;
+        };
+        let (Some(project), Some(service)) =
+            (&container.compose_project, &container.compose_service)
+        else {
+            self.status_message = "selected container is not Compose-managed".to_string();
+            return;
+        };
+        self.overlay_title = format!("Compose: {project}/{service}");
+        self.overlay_view = vec![
+            Line::from("Run from the Compose project directory:"),
+            Line::from(""),
+            Line::from(format!("docker compose -p {project} pull {service}")),
+            Line::from(format!("docker compose -p {project} up -d {service}")),
+            Line::from(""),
+            Line::from("These commands preserve the Compose file as the source of truth."),
+        ];
+        self.overlay_scroll.set(0);
+        self.overlay = Overlay::ContainerInfo;
+    }
+
+    fn confirm_kill_selected(&mut self) {
+        let Some(container) = self.selected_container() else {
+            self.status_message = "kill is available on the Containers tab".to_string();
+            return;
+        };
+        self.overlay = Overlay::Confirm(ConfirmAction::KillContainer(container.id, container.name));
+    }
+
+    fn rename_selected(&mut self) {
+        let Some(container) = self.selected_container() else {
+            self.status_message = "rename is available on the Containers tab".to_string();
+            return;
+        };
+        self.input_buffer = container.name.clone();
+        self.input_prompt = format!("New name for {}", container.name);
+        self.input_purpose = Some(InputPurpose::RenameContainer(container.id));
+        self.overlay = Overlay::Input;
     }
 
     fn confirm_remove_selected(&mut self) {
@@ -2311,6 +3317,7 @@ impl App {
     fn run_confirmed(&mut self, action: ConfirmAction) {
         let client = self.client.clone();
         let tx = self.tx.clone();
+        let host_generation = self.host_generation;
         match action {
             ConfirmAction::RemoveContainer(id, name) => {
                 self.status_message = format!("removing {name}…");
@@ -2320,7 +3327,7 @@ impl App {
                         Err(e) => format!("error: {e}"),
                     };
                     let _ = tx.send(AppEvent::Message(msg));
-                    reload_into(&client, &tx).await;
+                    let _ = tx.send(AppEvent::RequestReload(host_generation));
                 });
             }
             ConfirmAction::RemoveImage(id, name) => {
@@ -2331,7 +3338,18 @@ impl App {
                         Err(e) => format!("error: {e}"),
                     };
                     let _ = tx.send(AppEvent::Message(msg));
-                    reload_into(&client, &tx).await;
+                    let _ = tx.send(AppEvent::RequestReload(host_generation));
+                });
+            }
+            ConfirmAction::KillContainer(id, name) => {
+                self.status_message = format!("killing {name}…");
+                tokio::spawn(async move {
+                    let message = match client.kill_container(&id).await {
+                        Ok(()) => format!("killed {name}"),
+                        Err(error) => format!("error: {error}"),
+                    };
+                    let _ = tx.send(AppEvent::Message(message));
+                    let _ = tx.send(AppEvent::RequestReload(host_generation));
                 });
             }
             ConfirmAction::PruneImages(all) => {
@@ -2358,18 +3376,25 @@ impl App {
                 );
             }
             ConfirmAction::ApplyUpdate(id, image) => {
+                self.apply_generation = self.apply_generation.wrapping_add(1);
+                let apply_generation = self.apply_generation;
                 self.apply = Some(ApplyState::new(format!("Updating {image}")));
                 self.overlay = Overlay::ApplyProgress;
+                let health_timeout =
+                    std::time::Duration::from_secs(self.config.health_timeout_seconds);
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation_cancel = Some(cancel.clone());
                 let tx2 = tx.clone();
                 tokio::spawn(async move {
                     let _ = client
-                        .apply_update(&id, &image, move |p| {
-                            let _ = tx2.send(AppEvent::Apply(p));
+                        .apply_update(&id, &image, health_timeout, &cancel, move |p| {
+                            let _ = tx2.send(AppEvent::Apply(apply_generation, p));
                         })
                         .await;
                 });
             }
-            ConfirmAction::ApplyAll(_) => {
+            ConfirmAction::ApplyAll(queue) => {
+                self.apply_queue = queue;
                 self.start_next_apply();
             }
         }
@@ -2377,13 +3402,21 @@ impl App {
 
     /// Kick off a prune run with a live progress overlay.
     fn start_prune(&mut self, title: &str, kinds: Vec<PruneKind>) {
+        self.apply_generation = self.apply_generation.wrapping_add(1);
+        let operation_generation = self.apply_generation;
         self.prune = Some(PruneState::new(title.to_string(), &kinds));
         self.overlay = Overlay::PruneProgress;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.operation_cancel = Some(cancel.clone());
         let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             for (i, kind) in kinds.iter().enumerate() {
-                let _ = tx.send(AppEvent::Prune(PruneEvent::Start(i)));
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = tx.send(AppEvent::Prune(operation_generation, PruneEvent::Cancelled));
+                    return;
+                }
+                let _ = tx.send(AppEvent::Prune(operation_generation, PruneEvent::Start(i)));
                 let result = match kind {
                     PruneKind::Containers => client.prune_containers().await,
                     PruneKind::Images(all) => client.prune_images(*all).await,
@@ -2394,9 +3427,9 @@ impl App {
                     Ok(freed) => PruneEvent::Done(i, freed),
                     Err(e) => PruneEvent::Failed(i, e.to_string()),
                 };
-                let _ = tx.send(AppEvent::Prune(event));
+                let _ = tx.send(AppEvent::Prune(operation_generation, event));
             }
-            let _ = tx.send(AppEvent::Prune(PruneEvent::Finished));
+            let _ = tx.send(AppEvent::Prune(operation_generation, PruneEvent::Finished));
         });
     }
 
@@ -2489,15 +3522,24 @@ impl App {
 }
 
 /// Fetch fresh daemon data and push it to the UI as a reload.
-async fn reload_into(client: &DockerClient, tx: &UnboundedSender<AppEvent>) {
+async fn reload_into(
+    client: &DockerClient,
+    tx: &UnboundedSender<AppEvent>,
+    host_generation: u64,
+    reload_generation: u64,
+) {
     let images = client.list_images(false).await.unwrap_or_default();
     let containers = client.list_containers(true).await.unwrap_or_default();
     let usage = client.disk_usage().await.unwrap_or_default();
-    let _ = tx.send(AppEvent::Reloaded(ReloadData {
-        images,
-        containers,
-        usage,
-    }));
+    let _ = tx.send(AppEvent::Reloaded(
+        host_generation,
+        reload_generation,
+        ReloadData {
+            images,
+            containers,
+            usage,
+        },
+    ));
 }
 
 /// Enter raw mode + alternate screen with mouse capture.
@@ -2506,39 +3548,106 @@ async fn reload_into(client: &DockerClient, tx: &UnboundedSender<AppEvent>) {
 /// prints, so a panic anywhere in the app never leaves the user's shell in raw
 /// mode with mouse reporting on.
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = restore_raw_terminal();
         default_hook(info);
     }));
 
+    enter_terminal()
+}
+
+fn enter_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+        let _ = disable_raw_mode();
+        return Err(error.into());
+    }
+
     let backend = CrosstermBackend::new(stdout);
-    let terminal = Terminal::new(backend)?;
-    Ok(terminal)
+    match Terminal::new(backend) {
+        Ok(terminal) => Ok(terminal),
+        Err(error) => {
+            let _ = restore_raw_terminal();
+            Err(error.into())
+        }
+    }
+}
+
+fn spawn_input_reader(tx: UnboundedSender<AppEvent>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = EventStream::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(1000));
+        loop {
+            tokio::select! {
+                maybe_event = reader.next() => {
+                    match maybe_event {
+                        Some(Ok(event)) => {
+                            if tx.send(AppEvent::Input(event)).is_err() { break; }
+                        }
+                        Some(Err(_)) | None => break,
+                    }
+                }
+                _ = tick.tick() => {
+                    if tx.send(AppEvent::Tick).is_err() { break; }
+                }
+            }
+        }
+    })
+}
+
+fn run_container_terminal(request: &TerminalRequest, endpoint: Option<&str>) -> Result<()> {
+    let mut command = std::process::Command::new("docker");
+    if let Some(endpoint) = endpoint {
+        command.env("DOCKER_HOST", endpoint);
+    }
+    match request {
+        TerminalRequest::Shell(id) => {
+            command.args([
+                "exec",
+                "-it",
+                id,
+                "sh",
+                "-c",
+                "command -v bash >/dev/null 2>&1 && exec bash || exec sh",
+            ]);
+        }
+        TerminalRequest::Exec { id, command: input } => {
+            command.args(["exec", "-it", id, "sh", "-lc", input]);
+        }
+        TerminalRequest::Attach(id) => {
+            command.args(["attach", id]);
+        }
+    }
+    let status = command.status().context("starting docker command")?;
+    if !status.success() {
+        anyhow::bail!("docker command exited with {status}");
+    }
+    Ok(())
 }
 
 /// Low-level terminal restore, independent of any `Terminal` handle so it can run
 /// from the panic hook. Best-effort: ignores errors from an already-broken tty.
 fn restore_raw_terminal() -> io::Result<()> {
     let mut stdout = io::stdout();
-    execute!(stdout, LeaveAlternateScreen, DisableMouseCapture)?;
-    disable_raw_mode()?;
-    Ok(())
+    let screen_result = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+    let raw_result = disable_raw_mode();
+    screen_result.and(raw_result)
 }
 
 /// Restore the terminal to its normal state.
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(
+    let raw_result = disable_raw_mode();
+    let screen_result = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
         DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    );
+    let cursor_result = terminal.show_cursor();
+    raw_result?;
+    screen_result?;
+    cursor_result?;
     Ok(())
 }
 
@@ -2572,14 +3681,29 @@ mod tests {
             overlay_view: Vec::new(),
             overlay_scroll: Cell::new(0),
             overlay_title: String::new(),
+            log_lines: Vec::new(),
+            log_query: String::new(),
+            log_container: None,
+            log_follow: false,
+            log_timestamps: false,
+            log_cancel: None,
             status_message: "Loading…".to_string(),
             should_quit: false,
+            terminal_requested: None,
+            collapsed_projects: HashSet::new(),
             palette_query: String::new(),
             palette_index: 0,
             filter: String::new(),
             filter_active: false,
             hosts: vec![("local".to_string(), None)],
             host_index: 0,
+            host_generation: 0,
+            host_switch_generation: 0,
+            host_picker_index: 0,
+            reload_generation: 0,
+            request_generation: 0,
+            apply_generation: 0,
+            operation_cancel: None,
             apply_queue: Vec::new(),
             input_buffer: String::new(),
             input_prompt: String::new(),
@@ -2592,7 +3716,9 @@ mod tests {
             list_offset: Cell::new(0),
             state_dirty: false,
             last_state_save: Instant::now(),
+            config_modified: None,
             update_limit: Arc::new(Semaphore::new(4)),
+            update_tasks: Vec::new(),
             config: Config::default(),
             tx,
         }
@@ -2615,6 +3741,45 @@ mod tests {
         let mut regions = Vec::new();
         terminal.draw(|f| ui::draw(f, app, &mut regions)).unwrap();
         buffer_rows(terminal.backend().buffer())
+    }
+
+    fn compose_container(name: &str, service: &str) -> ContainerInfo {
+        ContainerInfo {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            image: format!("example/{service}:latest"),
+            image_id: format!("sha256:{name}"),
+            state: "running".to_string(),
+            status: "Up".to_string(),
+            compose_project: Some("demo".to_string()),
+            compose_service: Some(service.to_string()),
+            updates_enabled: true,
+            auto_apply: false,
+        }
+    }
+
+    #[test]
+    fn compose_projects_have_collapsible_header_rows() {
+        let mut app = test_app();
+        app.tab = Tab::Containers;
+        app.containers = vec![
+            compose_container("demo-web-1", "web"),
+            compose_container("demo-db-1", "db"),
+        ];
+
+        assert_eq!(app.visible_container_rows().len(), 3);
+        assert_eq!(app.selected_project().as_deref(), Some("demo"));
+
+        app.open_details();
+
+        assert_eq!(app.visible_container_rows().len(), 1);
+        assert!(matches!(
+            app.visible_container_rows()[0],
+            ContainerRow::Project {
+                collapsed: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2647,6 +3812,25 @@ mod tests {
         ));
         let text = render(&app).join("\n");
         assert!(text.contains("press y to confirm"));
+    }
+
+    #[test]
+    fn long_overlay_renders_within_tiny_terminal() {
+        for (width, height) in [(40, 12), (20, 8)] {
+            let mut app = test_app();
+            app.overlay = Overlay::Logs;
+            app.overlay_title = "logs".to_string();
+            app.overlay_view = vec![Line::from(
+                "a very long container log line that must wrap without escaping the overlay",
+            )];
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut regions = Vec::new();
+            terminal.draw(|f| ui::draw(f, &app, &mut regions)).unwrap();
+            assert!(regions.iter().all(|region| {
+                region.rect.x.saturating_add(region.rect.width) <= width
+                    && region.rect.y.saturating_add(region.rect.height) <= height
+            }));
+        }
     }
 
     /// Regression guard for P1.12: opening and closing an overlay must not leave a

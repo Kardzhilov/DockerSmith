@@ -1,0 +1,7 @@
+.git
+.github
+docs
+local
+target
+Dockerfile*
+README.md

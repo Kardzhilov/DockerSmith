@@ -5,8 +5,9 @@
 //! `~/.config/dockersmith/state.json` so it survives restarts.
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -49,6 +50,14 @@ pub enum NotifyKind {
     Ntfy,
     /// Generic JSON webhook: POST `{title, message}`.
     Webhook,
+    /// Discord webhook: POST `{content}`.
+    Discord,
+    /// Slack-compatible webhook: POST `{text}`.
+    Slack,
+    /// Gotify application endpoint: POST `{title, message, priority}`.
+    Gotify,
+    /// Telegram Bot API URL with a `chat_id` query parameter.
+    Telegram,
 }
 
 /// Notification settings.
@@ -116,6 +125,14 @@ pub struct Config {
     /// Age after which a cached update verdict is considered stale.
     #[serde(default = "default_cache_ttl_minutes")]
     pub cache_ttl_minutes: u64,
+
+    /// Maximum time to wait for a replacement container's healthcheck.
+    #[serde(default = "default_health_timeout_seconds")]
+    pub health_timeout_seconds: u64,
+
+    /// Number of existing log lines loaded when opening the log overlay.
+    #[serde(default = "default_log_tail")]
+    pub log_tail: usize,
 }
 
 fn default_theme() -> String {
@@ -130,6 +147,14 @@ fn default_cache_ttl_minutes() -> u64 {
     360
 }
 
+fn default_health_timeout_seconds() -> u64 {
+    30
+}
+
+fn default_log_tail() -> usize {
+    200
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -140,6 +165,8 @@ impl Default for Config {
             github_token: None,
             check_on_start: default_check_on_start(),
             cache_ttl_minutes: default_cache_ttl_minutes(),
+            health_timeout_seconds: default_health_timeout_seconds(),
+            log_tail: default_log_tail(),
         }
     }
 }
@@ -153,7 +180,16 @@ impl Config {
     }
 
     fn config_path() -> Result<PathBuf> {
-        Ok(Self::dir()?.join("config.toml"))
+        Ok(std::env::var_os("DOCKERSMITH_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or(Self::dir()?.join("config.toml")))
+    }
+
+    pub fn modified_time() -> Option<std::time::SystemTime> {
+        Self::config_path()
+            .ok()
+            .and_then(|path| fs::metadata(path).ok())
+            .and_then(|metadata| metadata.modified().ok())
     }
 
     /// Load config from disk, creating a default file if none exists.
@@ -171,19 +207,93 @@ impl Config {
         }
         let cfg: Config =
             toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<()> {
+        const MAX_MINUTES: u64 = 525_600;
+        if !(1..=MAX_MINUTES).contains(&self.schedule.interval_minutes) {
+            anyhow::bail!("schedule.interval_minutes must be between 1 and {MAX_MINUTES}");
+        }
+        if !(1..=MAX_MINUTES).contains(&self.cache_ttl_minutes) {
+            anyhow::bail!("cache_ttl_minutes must be between 1 and {MAX_MINUTES}");
+        }
+        if !(1..=3_600).contains(&self.health_timeout_seconds) {
+            anyhow::bail!("health_timeout_seconds must be between 1 and 3600");
+        }
+        if !(1..=10_000).contains(&self.log_tail) {
+            anyhow::bail!("log_tail must be between 1 and 10000");
+        }
+        let mut names = std::collections::HashSet::new();
+        for host in &self.hosts {
+            let name = host.name.trim();
+            if name.is_empty() || name.contains('|') {
+                anyhow::bail!("host names must be non-empty and must not contain `|`");
+            }
+            if name == "local" {
+                anyhow::bail!("host name `local` is reserved for the built-in local daemon");
+            }
+            if !names.insert(name) {
+                anyhow::bail!("duplicate host name `{name}`");
+            }
+            if !["unix://", "tcp://", "http://", "ssh://"]
+                .iter()
+                .any(|scheme| host.endpoint.starts_with(scheme))
+            {
+                anyhow::bail!("host `{name}` has an unsupported Docker endpoint");
+            }
+        }
+        Ok(())
     }
 
     /// Persist config to disk.
     pub fn save(&self) -> Result<()> {
-        let dir = Self::dir()?;
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("creating config dir {}", dir.display()))?;
         let path = Self::config_path()?;
+        let dir = path
+            .parent()
+            .context("config path has no parent directory")?;
+        fs::create_dir_all(dir)
+            .with_context(|| format!("creating config dir {}", dir.display()))?;
         let text = toml::to_string_pretty(self).context("serializing config")?;
-        fs::write(&path, text).with_context(|| format!("writing config {}", path.display()))?;
+        atomic_write(&path, text.as_bytes())
+            .with_context(|| format!("writing config {}", path.display()))?;
         Ok(())
     }
+}
+
+fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("destination has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("destination has an invalid file name")?;
+    for attempt in 0..100u32 {
+        let temp = parent.join(format!(".{file_name}.tmp-{}-{attempt}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(mut file) => {
+                let result = (|| -> Result<()> {
+                    file.write_all(contents)?;
+                    file.sync_all()?;
+                    fs::rename(&temp, path)?;
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                    Ok(())
+                })();
+                if result.is_err() {
+                    let _ = fs::remove_file(&temp);
+                }
+                return result;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("could not allocate a temporary file for {}", path.display())
 }
 
 fn unknown_config_keys(text: &str) -> Vec<String> {
@@ -202,6 +312,8 @@ fn unknown_config_keys(text: &str) -> Vec<String> {
         "github_token",
         "check_on_start",
         "cache_ttl_minutes",
+        "health_timeout_seconds",
+        "log_tail",
     ];
     unknown.extend(
         root.keys()
@@ -263,27 +375,53 @@ pub struct State {
 
 impl State {
     fn state_path() -> Result<PathBuf> {
-        Ok(Config::dir()?.join("state.json"))
+        Ok(std::env::var_os("DOCKERSMITH_STATE")
+            .map(PathBuf::from)
+            .unwrap_or(Config::dir()?.join("state.json")))
     }
 
-    /// Load state, returning defaults if the file is missing or corrupt.
+    /// Load state, preserving malformed data before returning defaults.
     pub fn load() -> Self {
         let Ok(path) = Self::state_path() else {
             return State::default();
         };
         match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => State::default(),
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(state) => state,
+                Err(error) => {
+                    let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+                    let backup = path.with_file_name(format!("state.json.corrupt-{timestamp}"));
+                    match fs::rename(&path, &backup) {
+                        Ok(()) => eprintln!(
+                            "warning: malformed state {} preserved as {}: {error}",
+                            path.display(),
+                            backup.display()
+                        ),
+                        Err(rename_error) => eprintln!(
+                            "warning: malformed state {} could not be preserved ({rename_error}): {error}",
+                            path.display()
+                        ),
+                    }
+                    State::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(error) => {
+                eprintln!("warning: could not read state {}: {error}", path.display());
+                State::default()
+            }
         }
     }
 
     /// Persist state to disk.
     pub fn save(&self) -> Result<()> {
-        let dir = Config::dir()?;
-        fs::create_dir_all(&dir)?;
         let path = Self::state_path()?;
+        let dir = path
+            .parent()
+            .context("state path has no parent directory")?;
+        fs::create_dir_all(dir)?;
         let text = serde_json::to_string_pretty(self)?;
-        fs::write(path, text)?;
+        atomic_write(&path, text.as_bytes())?;
         Ok(())
     }
 

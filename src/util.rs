@@ -12,10 +12,19 @@ pub fn format_bytes(bytes: i64) -> String {
 
 /// Format a past timestamp as a short relative string (e.g. `3h ago`).
 pub fn format_relative(dt: chrono::DateTime<chrono::Utc>) -> String {
-    let secs = chrono::Utc::now()
-        .signed_duration_since(dt)
-        .num_seconds()
-        .max(0);
+    let secs = chrono::Utc::now().signed_duration_since(dt).num_seconds();
+    if secs < 0 {
+        let future = secs.unsigned_abs();
+        return if future < 60 {
+            format!("in {future}s")
+        } else if future < 3600 {
+            format!("in {}m", future / 60)
+        } else if future < 86_400 {
+            format!("in {}h", future / 3600)
+        } else {
+            format!("in {}d", future / 86_400)
+        };
+    }
     if secs < 60 {
         format!("{secs}s ago")
     } else if secs < 3600 {
@@ -46,12 +55,12 @@ pub fn strip_ansi(input: &str) -> String {
                         }
                     }
                 }
-                // OSC sequence: consume until BEL.
+                // OSC sequence: consume until BEL or String Terminator.
                 Some(']') => {
                     chars.next();
                     while let Some(&c2) = chars.peek() {
                         chars.next();
-                        if c2 == '\u{7}' {
+                        if c2 == '\u{7}' || (c2 == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
                             break;
                         }
                     }
@@ -73,17 +82,59 @@ pub struct ImageRef {
     pub registry: String,
     pub repository: String,
     pub tag: String,
+    pub digest: Option<String>,
 }
 
 impl ImageRef {
+    /// Validate and parse an image reference used for registry operations.
+    pub fn try_parse(reference: &str) -> anyhow::Result<Self> {
+        if reference.is_empty()
+            || reference.chars().any(char::is_whitespace)
+            || reference.chars().any(char::is_control)
+        {
+            anyhow::bail!("image reference must be non-empty and contain no whitespace");
+        }
+        if reference.matches('@').count() > 1 {
+            anyhow::bail!("image reference contains multiple digest separators");
+        }
+        let (name, digest) = reference
+            .split_once('@')
+            .map_or((reference, None), |(name, digest)| (name, Some(digest)));
+        if name.is_empty() || name.split('/').any(str::is_empty) {
+            anyhow::bail!("image reference contains an empty name component");
+        }
+        let last = name.rsplit('/').next().unwrap_or_default();
+        if last.ends_with(':') {
+            anyhow::bail!("image reference contains an empty tag");
+        }
+        if let Some(digest) = digest {
+            let (algorithm, encoded) = digest
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("image digest must be algorithm:encoded"))?;
+            if algorithm.is_empty()
+                || !algorithm.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || "+._-".contains(character)
+                })
+                || encoded.is_empty()
+                || !encoded
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit())
+                || (algorithm.eq_ignore_ascii_case("sha256") && encoded.len() != 64)
+            {
+                anyhow::bail!("image reference contains an invalid digest");
+            }
+        }
+        Ok(Self::parse(reference))
+    }
+
     /// Parse an image reference like `ghcr.io/owner/app:1.2` or `redis`.
     ///
     /// Applies Docker Hub normalization: bare names get the `library/` prefix
     /// and the `index.docker.io` registry; a missing tag defaults to `latest`.
     pub fn parse(reference: &str) -> Self {
         // Split off digest if present (`repo@sha256:...`) — tag/digest both dropped for repo.
-        let (ref_no_digest, _digest) = match reference.split_once('@') {
-            Some((r, d)) => (r, Some(d)),
+        let (ref_no_digest, digest) = match reference.split_once('@') {
+            Some((r, d)) => (r, (!d.is_empty()).then(|| d.to_string())),
             None => (reference, None),
         };
 
@@ -121,7 +172,13 @@ impl ImageRef {
             registry,
             repository,
             tag,
+            digest,
         }
+    }
+
+    /// Manifest selector used for registry requests: a pinned digest wins over a tag.
+    pub fn manifest_reference(&self) -> &str {
+        self.digest.as_deref().unwrap_or(&self.tag)
     }
 
     /// Best-guess GitHub `owner/repo` for changelog lookup.
@@ -189,6 +246,32 @@ mod tests {
     }
 
     #[test]
+    fn preserves_digest_manifest_reference() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let r = ImageRef::try_parse(&format!("ghcr.io/owner/app@{digest}")).unwrap();
+        assert_eq!(r.digest.as_deref(), Some(digest.as_str()));
+        assert_eq!(r.manifest_reference(), digest);
+    }
+
+    #[test]
+    fn rejects_malformed_image_references() {
+        for reference in [
+            "",
+            "repo:",
+            "repo@",
+            "repo//image",
+            "repo@@sha256:abc",
+            "repo name:latest",
+            "repo@sha256:abc",
+        ] {
+            assert!(
+                ImageRef::try_parse(reference).is_err(),
+                "accepted {reference:?}"
+            );
+        }
+    }
+
+    #[test]
     fn guesses_github_repo() {
         assert_eq!(
             ImageRef::parse("ghcr.io/owner/app:1").guess_github_repo(),
@@ -212,5 +295,6 @@ mod tests {
         assert_eq!(strip_ansi("a\rb"), "ab");
         assert_eq!(strip_ansi("tab\tsep"), "tab sep");
         assert_eq!(strip_ansi("plain"), "plain");
+        assert_eq!(strip_ansi("a\u{1b}]0;title\u{1b}\\b"), "ab");
     }
 }

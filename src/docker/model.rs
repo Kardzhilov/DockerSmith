@@ -101,12 +101,21 @@ pub struct ContainerInfo {
     pub state: String,
     /// Human status line, e.g. `Up 3 hours`.
     pub status: String,
+    /// Docker Compose project and service labels, when managed by Compose.
+    pub compose_project: Option<String>,
+    pub compose_service: Option<String>,
+    /// Per-container update policy from DockerSmith labels.
+    pub updates_enabled: bool,
+    pub auto_apply: bool,
 }
 
 impl ContainerInfo {
     /// Display name (already stripped of the leading `/`).
     pub fn display_name(&self) -> String {
-        self.name.clone()
+        match (&self.compose_project, &self.compose_service) {
+            (Some(project), Some(service)) => format!("{project}/{service} ({})", self.name),
+            _ => self.name.clone(),
+        }
     }
 
     /// Whether the container is currently running.
@@ -223,6 +232,8 @@ pub enum UpdateStatus {
     UpdateAvailable,
     /// The image is built locally / has no registry digest to compare.
     LocalOnly,
+    /// The registry resolved, but the daemon exposes no local digest to compare.
+    ComparisonUnavailable,
     /// The check failed (network, auth, etc.).
     Error(String),
 }
@@ -247,6 +258,12 @@ pub struct UpdateInfo {
     /// Registry manifest digest observed during the check.
     #[serde(default)]
     pub remote_digest: Option<String>,
+    /// Local unpacked image size in bytes.
+    #[serde(default)]
+    pub current_size: Option<i64>,
+    /// Remote compressed layer size in bytes.
+    #[serde(default)]
+    pub remote_size: Option<i64>,
     /// When this check completed.
     #[serde(default)]
     pub checked_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -264,6 +281,8 @@ impl UpdateInfo {
             changelog_repo: None,
             local_id: None,
             remote_digest: None,
+            current_size: None,
+            remote_size: None,
             checked_at: None,
         }
     }
@@ -311,6 +330,8 @@ mod tests {
             changelog_repo: None,
             local_id: None,
             remote_digest: None,
+            current_size: None,
+            remote_size: None,
             checked_at: None,
         }
     }

@@ -8,9 +8,11 @@ use ratatui::widgets::{
     Table, TableState, Tabs, Wrap,
 };
 use ratatui::Frame;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
-    App, ClickRegion, ClickTarget, ConfirmAction, Overlay, SortKey, StepStatus, Tab, UiAction,
+    App, ClickRegion, ClickTarget, ConfirmAction, ContainerRow, Overlay, SortKey, StepStatus, Tab,
+    UiAction,
 };
 use crate::docker::model::{UpdateInfo, UpdateStatus};
 use crate::util::format_bytes;
@@ -52,7 +54,7 @@ pub fn draw(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
     // Base regions (tabs/rows/footer) are only clickable when no overlay is open.
     let base = matches!(app.overlay(), Overlay::None);
 
-    draw_tabs(f, app, chunks[0], regions);
+    draw_tabs(f, app, chunks[0], regions, base);
     match app.tab() {
         Tab::Images => draw_images(f, app, chunks[1], regions, base),
         Tab::Containers => draw_containers(f, app, chunks[1], regions, base),
@@ -70,15 +72,27 @@ pub fn draw(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>) {
         Overlay::PruneProgress => draw_prune_progress(f, app, regions),
         Overlay::Confirm(action) => draw_confirm(f, app, action, regions),
         Overlay::Input => draw_input(f, app, regions),
-        Overlay::Logs | Overlay::Changelog | Overlay::ContainerInfo => {
+        Overlay::Logs | Overlay::Changelog | Overlay::ContainerInfo | Overlay::HostPicker => {
             draw_scroll_overlay(f, app, regions)
         }
     }
 
+    let bounds = f.area();
+    for region in regions.iter_mut() {
+        region.rect = region.rect.intersection(bounds);
+    }
+    regions.retain(|region| region.rect.width > 0 && region.rect.height > 0);
+
     let _ = theme;
 }
 
-fn draw_tabs(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegion>) {
+fn draw_tabs(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    regions: &mut Vec<ClickRegion>,
+    interactive: bool,
+) {
     let theme = app.theme();
     let titles: Vec<Line> = Tab::ALL
         .iter()
@@ -106,14 +120,15 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegion
         );
     f.render_widget(tabs, area);
 
-    // Record a click region per tab. Titles render inside the border as
-    // ` Title ` separated by the default divider ` | `.
-    let mut x = area.x + 1; // inside the left border
-    let y = area.y + 1; // the content row
-    for t in Tab::ALL {
-        let width = t.title().chars().count() as u16 + 2; // ` Title `
-        push_region(regions, x, y, width, ClickTarget::Tab(t));
-        x += width + 3; // account for the ` | ` divider between tabs
+    if interactive {
+        // Titles render inside the border as ` Title ` separated by ` | `.
+        let mut x = area.x + 1;
+        let y = area.y + 1;
+        for t in Tab::ALL {
+            let width = t.title().width() as u16 + 2;
+            push_region(regions, x, y, width, ClickTarget::Tab(t));
+            x += width + 3;
+        }
     }
 }
 
@@ -207,10 +222,42 @@ fn draw_containers(
     let w = |i: usize| *widths.get(i).unwrap_or(&0) as usize;
 
     let rows: Vec<Row> = app
-        .visible_containers()
+        .visible_container_rows()
         .into_iter()
         .enumerate()
-        .map(|(i, c)| {
+        .map(|(i, row)| {
+            let ContainerRow::Container(c) = row else {
+                let ContainerRow::Project {
+                    name,
+                    count,
+                    collapsed,
+                } = row
+                else {
+                    unreachable!()
+                };
+                let marker = if collapsed { "▸" } else { "▾" };
+                return Row::new(vec![
+                    Cell::from(format!("{marker} {name} ({count})")),
+                    Cell::from("Compose project"),
+                    Cell::from(""),
+                    Cell::from(""),
+                    Cell::from(""),
+                    Cell::from(""),
+                ])
+                .style(
+                    row_style(theme, i == app.selected())
+                        .add_modifier(Modifier::BOLD)
+                        .fg(theme.accent),
+                );
+            };
+            let display_name = match &c.compose_project {
+                Some(_) => format!(
+                    "  {} ({})",
+                    c.compose_service.as_deref().unwrap_or(&c.name),
+                    c.name
+                ),
+                None => c.display_name(),
+            };
             let info = app.container_update(c).cloned();
             let deferred = app.deferred_days_left(&c.image);
             let (cpu, mem) = match app.stats().get(&c.id) {
@@ -240,7 +287,7 @@ fn draw_containers(
                 ),
             };
             Row::new(vec![
-                Cell::from(truncate_ellipsis(&c.display_name(), w(0))),
+                Cell::from(truncate_ellipsis(&display_name, w(0))),
                 Cell::from(truncate_ellipsis(&c.image, w(1))),
                 Cell::from(Span::styled(
                     truncate_ellipsis(&state_text, w(2)),
@@ -263,7 +310,7 @@ fn draw_containers(
             app.total_containers(),
         ),
     ));
-    let count = app.visible_containers().len();
+    let count = app.visible_container_rows().len();
     let offset = list_offset(app, count, area);
     let mut ts = TableState::default().with_offset(offset);
     f.render_stateful_widget(table, area, &mut ts);
@@ -563,6 +610,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
             ("i info", UiAction::Info),
             ("s start/stop", UiAction::StartStop),
             ("R restart", UiAction::Restart),
+            ("P pause", UiAction::Pause),
+            ("K kill", UiAction::Kill),
+            ("N rename", UiAction::Rename),
             ("L logs", UiAction::Logs),
             ("w changelog", UiAction::Changelog),
             ("x rm", UiAction::Remove),
@@ -572,6 +622,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
         ]),
         Tab::Images => head.extend([
             ("a pull", UiAction::Pull),
+            ("i info", UiAction::Info),
             ("w changelog", UiAction::Changelog),
             ("d defer", UiAction::Defer),
             ("x rm", UiAction::Remove),
@@ -595,8 +646,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, regions: &mut Vec<ClickRegi
     ]);
 
     let sep = " · ";
-    let sep_w = sep.chars().count() as u16;
-    let seg_w = |s: &str| s.chars().count() as u16;
+    let sep_w = sep.width() as u16;
+    let seg_w = |s: &str| s.width() as u16;
     let tail_w: u16 = tail.iter().map(|(l, _)| sep_w + seg_w(l)).sum();
     let ell_w = sep_w + 1;
 
@@ -670,11 +721,19 @@ fn help_lines(theme: &crate::theme::Theme) -> Vec<Line<'static>> {
         Line::from("  g / G          jump to top / bottom"),
         Line::from("  r              refresh"),
         Line::from("  u / U          check update (selected / all)"),
+        Line::from("  c              cancel running update checks"),
         Line::from("  ⏎              update details (versions, dates, changelog)"),
-        Line::from("  a              apply update — pull + recreate container"),
+        Line::from("  a              pull image / apply container update"),
         Line::from("  s / R          start-stop / restart container"),
+        Line::from("  P / K          pause-resume / kill container"),
+        Line::from("  E              open interactive container shell"),
+        Line::from("  e / B          run command / attach to container"),
+        Line::from("  M              show Compose service update commands"),
+        Line::from("  On a Compose header: Enter collapse · u check project · M commands"),
+        Line::from("  Images: t tag · v push · C copy reference"),
+        Line::from("  N              rename container"),
         Line::from("  L / w          logs / changelog"),
-        Line::from("  x              remove container"),
+        Line::from("  x              remove selected image / container"),
         Line::from("  d              defer update 30 days (toggle)"),
         Line::from("  p              prune menu"),
         Line::from("  o / O          cycle sort column / reverse direction"),
@@ -685,7 +744,7 @@ fn help_lines(theme: &crate::theme::Theme) -> Vec<Line<'static>> {
         Line::from("  q / Ctrl-C     quit"),
         Line::from(""),
         Line::from(Span::styled(
-            "  In overlays: ↑↓ / j k / PgUp / PgDn / g / G scroll · Esc closes",
+            "  In logs: f follow · / search · t timestamps · navigation scrolls",
             Style::default().fg(theme.dim),
         )),
     ]
@@ -695,16 +754,47 @@ fn help_lines(theme: &crate::theme::Theme) -> Vec<Line<'static>> {
 /// offset to a full last page and showing a `[shown/total]` indicator when clipped.
 fn render_scroll_box(f: &mut Frame, app: &App, area: Rect, title: &str, lines: &[Line<'static>]) {
     let theme = app.theme();
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let mut visual_lines = Vec::new();
+    for line in lines {
+        let mut row = Vec::new();
+        let mut row_width = 0;
+        for span in &line.spans {
+            let mut chunk = String::new();
+            for character in span.content.chars() {
+                let character_width =
+                    unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+                if row_width + character_width > inner_width && row_width > 0 {
+                    if !chunk.is_empty() {
+                        row.push(Span::styled(std::mem::take(&mut chunk), span.style));
+                    }
+                    visual_lines.push(Line::from(std::mem::take(&mut row)));
+                    row_width = 0;
+                }
+                chunk.push(character);
+                row_width += character_width;
+            }
+            if !chunk.is_empty() {
+                row.push(Span::styled(chunk, span.style));
+            }
+        }
+        visual_lines.push(Line::from(row));
+    }
     let visible = area.height.saturating_sub(2) as usize;
-    let max_start = lines.len().saturating_sub(visible);
+    let max_start = visual_lines.len().saturating_sub(visible);
     let start = app.overlay_scroll().min(max_start);
     app.set_overlay_scroll(start);
-    let shown: Vec<Line> = lines.iter().skip(start).take(visible).cloned().collect();
-    let title = if lines.len() > visible {
+    let shown: Vec<Line> = visual_lines
+        .iter()
+        .skip(start)
+        .take(visible)
+        .cloned()
+        .collect();
+    let title = if visual_lines.len() > visible {
         format!(
             " {title}  [{}/{}] ",
-            (start + visible).min(lines.len()),
-            lines.len()
+            (start + visible).min(visual_lines.len()),
+            visual_lines.len()
         )
     } else {
         format!(" {title} ")
@@ -824,6 +914,7 @@ fn draw_confirm(f: &mut Frame, app: &App, action: &ConfirmAction, regions: &mut 
     let desc = match action {
         ConfirmAction::RemoveContainer(_, name) => format!("Remove container '{name}'?"),
         ConfirmAction::RemoveImage(_, name) => format!("Remove image '{name}'?"),
+        ConfirmAction::KillContainer(_, name) => format!("Kill container '{name}' immediately?"),
         ConfirmAction::PruneImages(false) => "Prune dangling images?".to_string(),
         ConfirmAction::PruneImages(true) => "Prune ALL unused images?".to_string(),
         ConfirmAction::PruneContainers => "Prune all stopped containers?".to_string(),
@@ -837,7 +928,8 @@ fn draw_confirm(f: &mut Frame, app: &App, action: &ConfirmAction, regions: &mut 
         ConfirmAction::ApplyUpdate(_, image) => {
             format!("Pull {image} and recreate this container?\n(preserves volumes, ports, env, and networks)")
         }
-        ConfirmAction::ApplyAll(n) => {
+        ConfirmAction::ApplyAll(queue) => {
+            let n = queue.len();
             format!("Apply updates to {n} container(s)?\nEach is pulled and recreated in turn.")
         }
     };
@@ -1018,6 +1110,7 @@ fn update_cell(
             ),
             UpdateStatus::Checking => ("checking…".to_string(), theme.dim),
             UpdateStatus::LocalOnly => ("local build".to_string(), theme.dim),
+            UpdateStatus::ComparisonUnavailable => ("no local digest".to_string(), theme.dim),
             UpdateStatus::Error(_) => ("error".to_string(), theme.err),
         }
     };
@@ -1042,14 +1135,23 @@ fn truncate_ellipsis(s: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    let count = s.chars().count();
+    let count = s.width();
     if count <= width {
         return s.to_string();
     }
     if width == 1 {
         return "…".to_string();
     }
-    let mut out: String = s.chars().take(width - 1).collect();
+    let mut used = 0;
+    let mut out = String::new();
+    for character in s.chars() {
+        let character_width = character.width().unwrap_or(0);
+        if used + character_width > width - 1 {
+            break;
+        }
+        out.push(character);
+        used += character_width;
+    }
     out.push('…');
     out
 }
@@ -1145,6 +1247,10 @@ fn draw_update_details(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
                 UpdateStatus::LocalOnly => {
                     val("locally built (no registry image)".to_string(), theme.dim)
                 }
+                UpdateStatus::ComparisonUnavailable => val(
+                    "registry resolved; local digest unavailable".to_string(),
+                    theme.dim,
+                ),
                 UpdateStatus::Error(e) => val(format!("error: {e}"), theme.err),
             };
             lines.push(Line::from(vec![label("status"), status_span]));
@@ -1191,6 +1297,28 @@ fn draw_update_details(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
                     Style::default().fg(theme.dim),
                 ),
             ]));
+            if let Some(digest) = &info.remote_digest {
+                lines.push(Line::from(vec![
+                    label("digest"),
+                    Span::styled(digest.clone(), Style::default().fg(theme.secondary)),
+                ]));
+            }
+            if let (Some(current), Some(remote)) = (info.current_size, info.remote_size) {
+                let delta = remote.saturating_sub(current);
+                let sign = if delta >= 0 { "+" } else { "-" };
+                lines.push(Line::from(vec![
+                    label("size"),
+                    val(
+                        format!(
+                            "{} → {} ({sign}{})",
+                            format_bytes(current),
+                            format_bytes(remote),
+                            format_bytes(delta.abs())
+                        ),
+                        theme.fg,
+                    ),
+                ]));
+            }
             lines.push(Line::from(""));
 
             match &info.changelog_repo {
@@ -1244,7 +1372,7 @@ fn draw_update_details(f: &mut Frame, app: &App, regions: &mut Vec<ClickRegion>)
     let col_of = |needle: &str| {
         footer_text
             .find(needle)
-            .map(|b| base_x + footer_text[..b].chars().count() as u16)
+            .map(|b| base_x + footer_text[..b].width() as u16)
     };
     if let Some(x) = col_of("u recheck") {
         push_region(
@@ -1528,6 +1656,8 @@ mod tests {
         assert_eq!(truncate_ellipsis("hello", 4), "hel…");
         assert_eq!(truncate_ellipsis("hello", 1), "…");
         assert_eq!(truncate_ellipsis("hello", 0), "");
+        assert_eq!(truncate_ellipsis("界界", 3), "界…");
+        assert_eq!(truncate_ellipsis("e\u{301}", 1), "e\u{301}");
     }
 
     #[test]

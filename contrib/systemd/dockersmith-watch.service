@@ -1,0 +1,21 @@
+[Unit]
+Description=DockerSmith container update watcher
+Documentation=https://github.com/Kardzhilov/DockerSmith
+After=docker.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/dockersmith watch
+Restart=on-failure
+RestartSec=10
+Environment=DOCKERSMITH_CONFIG=%h/.config/dockersmith/config.toml
+Environment=DOCKERSMITH_STATE=%h/.config/dockersmith/state.json
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=%h/.config/dockersmith
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+
+[Install]
+WantedBy=default.target

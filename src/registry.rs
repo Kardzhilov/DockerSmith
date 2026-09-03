@@ -5,8 +5,10 @@
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use bollard::auth::DockerCredentials;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
+use std::time::Duration;
 
 use crate::util::ImageRef;
 
@@ -18,6 +20,19 @@ pub const VERSION_LABELS: &[&str] = &[
     "org.label-schema.version",
     "app.version",
 ];
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+fn http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent("dockersmith")
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .context("building HTTP client")
+}
 
 /// Pick the first non-empty version label from a label map.
 pub fn version_from_labels(labels: &serde_json::Map<String, Value>) -> Option<String> {
@@ -49,6 +64,10 @@ pub struct Release {
     pub published_at: Option<String>,
     #[serde(default)]
     pub html_url: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
 }
 
 /// Resolve the GitHub `owner/repo` to use for an image's changelog.
@@ -63,11 +82,9 @@ pub fn resolve_source(image: &str, pinned: Option<&str>) -> Option<String> {
 
 /// Fetch the most recent releases for a GitHub `owner/repo`.
 pub async fn fetch_releases(repo: &str, token: Option<&str>, limit: usize) -> Result<Vec<Release>> {
+    let limit = limit.clamp(1, 100);
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page={limit}");
-    let client = reqwest::Client::builder()
-        .user_agent("dockersmith")
-        .build()
-        .context("building HTTP client")?;
+    let client = http_client()?;
 
     let mut req = client
         .get(&url)
@@ -76,11 +93,14 @@ pub async fn fetch_releases(repo: &str, token: Option<&str>, limit: usize) -> Re
         req = req.header("Authorization", format!("Bearer {t}"));
     }
 
-    let resp = req.send().await.context("requesting GitHub releases")?;
+    let resp = send_with_retry(req)
+        .await
+        .context("requesting GitHub releases")?;
     if !resp.status().is_success() {
         anyhow::bail!("GitHub API returned {} for {repo}", resp.status());
     }
-    let releases: Vec<Release> = resp.json().await.context("parsing GitHub releases")?;
+    let releases: Vec<Release> = serde_json::from_value(read_json_limited(resp).await?)
+        .context("parsing GitHub releases")?;
     Ok(releases.into_iter().take(limit).collect())
 }
 
@@ -91,6 +111,12 @@ pub struct RemoteImageMeta {
     pub version: Option<String>,
     /// Creation date (YYYY-MM-DD) of the latest image, if available.
     pub created: Option<String>,
+    /// Digest of the top-level manifest or index returned for the tag.
+    pub index_digest: Option<String>,
+    /// Selected platform-manifest digest when the top level is an index.
+    pub platform_digest: Option<String>,
+    /// Compressed bytes described by the selected manifest.
+    pub size: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +128,7 @@ pub struct RegistryPlatform {
 
 /// Load credentials for an image registry from the standard Docker CLI config.
 pub fn docker_credentials(image: &str) -> Option<DockerCredentials> {
-    let image_ref = ImageRef::parse(image);
+    let image_ref = ImageRef::try_parse(image).ok()?;
     let config_dir = std::env::var_os("DOCKER_CONFIG")
         .map(std::path::PathBuf::from)
         .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".docker")))?;
@@ -180,7 +206,18 @@ fn inline_credentials(entry: &Value, registry: &str) -> Option<DockerCredentials
 }
 
 fn helper_credentials(helper: &str, server: &str, registry: &str) -> Option<DockerCredentials> {
-    use std::io::Write;
+    let helper = helper.to_string();
+    let server = server.to_string();
+    let registry = registry.to_string();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = sender.send(run_credential_helper(&helper, &server, &registry));
+    });
+    receiver.recv_timeout(Duration::from_secs(5)).ok().flatten()
+}
+
+fn run_credential_helper(helper: &str, server: &str, registry: &str) -> Option<DockerCredentials> {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
 
     let mut child = Command::new(format!("docker-credential-{helper}"))
@@ -191,11 +228,27 @@ fn helper_credentials(helper: &str, server: &str, registry: &str) -> Option<Dock
         .spawn()
         .ok()?;
     child.stdin.take()?.write_all(server.as_bytes()).ok()?;
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
+    let mut stdout = child.stdout.take()?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(4_500);
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
         return None;
     }
-    let result: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let mut output = Vec::new();
+    stdout.read_to_end(&mut output).ok()?;
+    let result: Value = serde_json::from_slice(&output).ok()?;
     let username = result.get("Username")?.as_str()?.to_string();
     let password = result.get("Secret")?.as_str()?.to_string();
     let auth = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
@@ -225,7 +278,7 @@ pub async fn fetch_remote_meta(
     image: &str,
     platform: Option<&RegistryPlatform>,
 ) -> Result<RemoteImageMeta> {
-    let r = ImageRef::parse(image);
+    let r = ImageRef::try_parse(image).context("invalid image reference")?;
 
     // Docker Hub uses distinct hosts for auth and the v2 API.
     let (api_host, is_hub) = if r.registry == "index.docker.io" || r.registry == "docker.io" {
@@ -234,10 +287,7 @@ pub async fn fetch_remote_meta(
         (r.registry.clone(), false)
     };
 
-    let client = reqwest::Client::builder()
-        .user_agent("dockersmith")
-        .build()
-        .context("building HTTP client")?;
+    let client = http_client()?;
 
     let credentials = docker_credentials(image);
     let token = get_token(
@@ -252,29 +302,34 @@ pub async fn fetch_remote_meta(
     let base = format!("https://{api_host}/v2/{}", r.repository);
 
     // Fetch the top-level manifest (may be a single manifest or an index/list).
-    let manifest: Value = fetch_json(
+    let (manifest, index_digest) = fetch_json_with_digest(
         &client,
-        &format!("{base}/manifests/{}", r.tag),
+        &format!("{base}/manifests/{}", r.manifest_reference()),
         token.as_deref(),
         Some(MANIFEST_ACCEPT),
+        Some((&r.repository, credentials.as_ref())),
     )
     .await
     .context("fetching manifest")?;
 
     // Resolve a manifest list/index down to the manifest for this host's arch.
-    let manifest = if manifest.get("manifests").is_some() {
+    let (manifest, platform_digest) = if manifest.get("manifests").is_some() {
         let sub_digest = pick_platform_digest(&manifest, platform)
             .ok_or_else(|| anyhow!("no matching platform in manifest index"))?;
-        fetch_json(
-            &client,
-            &format!("{base}/manifests/{sub_digest}"),
-            token.as_deref(),
-            Some(MANIFEST_ACCEPT),
+        (
+            fetch_json(
+                &client,
+                &format!("{base}/manifests/{sub_digest}"),
+                token.as_deref(),
+                Some(MANIFEST_ACCEPT),
+                Some((&r.repository, credentials.as_ref())),
+            )
+            .await
+            .context("fetching platform manifest")?,
+            Some(sub_digest),
         )
-        .await
-        .context("fetching platform manifest")?
     } else {
-        manifest
+        (manifest, None)
     };
 
     let config_digest = manifest
@@ -283,6 +338,15 @@ pub async fn fetch_remote_meta(
         .and_then(|d| d.as_str())
         .ok_or_else(|| anyhow!("manifest has no config digest"))?
         .to_string();
+    let size = manifest
+        .get("layers")
+        .and_then(Value::as_array)
+        .map(|layers| {
+            layers
+                .iter()
+                .filter_map(|layer| layer.get("size").and_then(Value::as_i64))
+                .sum()
+        });
 
     // Fetch the config blob to read labels + creation date.
     let (version, created) = match fetch_json(
@@ -290,6 +354,7 @@ pub async fn fetch_remote_meta(
         &format!("{base}/blobs/{config_digest}"),
         token.as_deref(),
         None,
+        Some((&r.repository, credentials.as_ref())),
     )
     .await
     {
@@ -310,7 +375,13 @@ pub async fn fetch_remote_meta(
         Err(_) => (None, None),
     };
 
-    Ok(RemoteImageMeta { version, created })
+    Ok(RemoteImageMeta {
+        version,
+        created,
+        index_digest,
+        platform_digest,
+        size,
+    })
 }
 
 /// Obtain a Bearer token for the given repository, if the registry requires one.
@@ -322,7 +393,12 @@ async fn get_token(
     credentials: Option<&DockerCredentials>,
 ) -> Option<String> {
     if let Some(token) = credentials
-        .and_then(|credentials| credentials.identitytoken.as_deref())
+        .and_then(|credentials| {
+            credentials
+                .identitytoken
+                .as_deref()
+                .or(credentials.registrytoken.as_deref())
+        })
         .filter(|token| !token.is_empty())
     {
         return Some(token.to_string());
@@ -357,8 +433,8 @@ async fn get_token(
     // `repository:user/image:pull` in the challenge, which would yield a token that
     // 404s on the real manifest. The realm/service from the challenge are correct.
     let scope = format!("repository:{repository}:pull");
-    let url = format!("{realm}?service={service}&scope={scope}");
-    request_token(client, &url, credentials).await
+    let url = token_url(&realm, &service, &scope)?;
+    request_token(client, url.as_str(), credentials).await
 }
 
 /// GET a token URL and extract the `token`/`access_token` field.
@@ -376,11 +452,11 @@ async fn request_token(
     }) {
         request = request.basic_auth(username, Some(password));
     }
-    let resp = request.send().await.ok()?;
+    let resp = send_with_retry(request).await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let json: Value = resp.json().await.ok()?;
+    let json = read_json_limited(resp).await.ok()?;
     json.get("token")
         .or_else(|| json.get("access_token"))
         .and_then(|v| v.as_str())
@@ -389,23 +465,48 @@ async fn request_token(
 
 /// Parse a `key="value"` directive out of a WWW-Authenticate header.
 fn extract_directive(header: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=\"");
-    let start = header.find(&needle)? + needle.len();
-    let rest = &header[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    header.split(',').find_map(|directive| {
+        let directive = directive.trim();
+        let directive = directive
+            .strip_prefix("Bearer ")
+            .or_else(|| directive.strip_prefix("bearer "))
+            .unwrap_or(directive);
+        let (name, value) = directive.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case(key)
+            .then(|| value.trim().trim_matches('"').to_string())
+    })
+}
+
+fn token_url(realm: &str, service: &str, scope: &str) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(realm).ok()?;
+    url.query_pairs_mut()
+        .append_pair("service", service)
+        .append_pair("scope", scope);
+    Some(url)
+}
+
+fn normalize_architecture(architecture: &str) -> &str {
+    match architecture {
+        "x86_64" | "x86-64" => "amd64",
+        "aarch64" => "arm64",
+        "i386" | "i686" => "386",
+        other => other,
+    }
 }
 
 /// From a manifest index, pick the digest matching this host's OS/architecture.
 fn pick_platform_digest(index: &Value, platform: Option<&RegistryPlatform>) -> Option<String> {
-    let host_arch = platform
-        .map(|platform| platform.architecture.as_str())
-        .unwrap_or(match std::env::consts::ARCH {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
-            "arm" => "arm",
-            other => other,
-        });
+    let host_arch = normalize_architecture(
+        platform
+            .map(|platform| platform.architecture.as_str())
+            .unwrap_or(match std::env::consts::ARCH {
+                "x86_64" => "amd64",
+                "aarch64" => "arm64",
+                "arm" => "arm",
+                other => other,
+            }),
+    );
     let host_os = platform
         .map(|platform| platform.os.as_str())
         .unwrap_or("linux");
@@ -430,15 +531,6 @@ fn pick_platform_digest(index: &Value, platform: Option<&RegistryPlatform>) -> O
                 && os == Some(host_os)
                 && host_variant.map_or(true, |expected| variant == Some(expected))
         })
-        .or_else(|| {
-            manifests.iter().find(|m| {
-                let p = m.get("platform");
-                p.and_then(|p| p.get("architecture"))
-                    .and_then(Value::as_str)
-                    != Some("unknown")
-                    && p.and_then(|p| p.get("os")).and_then(Value::as_str) != Some("unknown")
-            })
-        })
         .and_then(|m| m.get("digest"))
         .and_then(|d| d.as_str())
         .map(|s| s.to_string())
@@ -450,20 +542,115 @@ async fn fetch_json(
     url: &str,
     token: Option<&str>,
     accept: Option<&str>,
+    challenge: Option<(&str, Option<&DockerCredentials>)>,
 ) -> Result<Value> {
-    let mut req = client.get(url);
-    if let Some(t) = token {
-        req = req.header("Authorization", format!("Bearer {t}"));
+    fetch_json_with_digest(client, url, token, accept, challenge)
+        .await
+        .map(|(value, _)| value)
+}
+
+async fn fetch_json_with_digest(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    accept: Option<&str>,
+    challenge: Option<(&str, Option<&DockerCredentials>)>,
+) -> Result<(Value, Option<String>)> {
+    let build_request = |bearer: Option<&str>| {
+        let mut request = client.get(url);
+        if let Some(token) = bearer {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        if let Some(accept) = accept {
+            request = request.header("Accept", accept);
+        }
+        request
+    };
+    let mut resp = send_with_retry(build_request(token))
+        .await
+        .context("registry request failed")?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let (Some((repository, credentials)), Some(header)) = (
+            challenge,
+            resp.headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|header| header.to_str().ok()),
+        ) {
+            let realm = extract_directive(header, "realm");
+            let service = extract_directive(header, "service").unwrap_or_default();
+            let scope = format!("repository:{repository}:pull");
+            if let Some(url) = realm.and_then(|realm| token_url(&realm, &service, &scope)) {
+                if let Some(retry_token) = request_token(client, url.as_str(), credentials).await {
+                    resp = send_with_retry(build_request(Some(&retry_token)))
+                        .await
+                        .context("authenticated registry request failed")?;
+                }
+            }
+        }
     }
-    if let Some(a) = accept {
-        req = req.header("Accept", a);
-    }
-    let resp = req.send().await.context("registry request failed")?;
     if !resp.status().is_success() {
         anyhow::bail!("registry returned {} for {url}", resp.status());
     }
-    let json: Value = resp.json().await.context("parsing registry JSON")?;
-    Ok(json)
+    let digest = resp
+        .headers()
+        .get("docker-content-digest")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    Ok((read_json_limited(resp).await?, digest))
+}
+
+async fn send_with_retry(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    let mut last_error = None;
+    for attempt in 0..3u64 {
+        let Some(next) = request.try_clone() else {
+            return request.send().await.context("HTTP request failed");
+        };
+        match next.send().await {
+            Ok(response)
+                if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || response.status().is_server_error() =>
+            {
+                if attempt == 2 {
+                    return Ok(response);
+                }
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|seconds| Duration::from_secs(seconds.min(5)))
+                    .unwrap_or_else(|| Duration::from_millis(250 * (1 << attempt)));
+                tokio::time::sleep(retry_after).await;
+            }
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                last_error = Some(error);
+                tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
+            }
+        }
+    }
+    Err(last_error
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("HTTP request failed after retries")))
+}
+
+async fn read_json_limited(response: reqwest::Response) -> Result<Value> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_JSON_BYTES as u64)
+    {
+        anyhow::bail!("HTTP JSON response exceeds {MAX_JSON_BYTES} bytes");
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("reading HTTP response")?;
+        if bytes.len().saturating_add(chunk.len()) > MAX_JSON_BYTES {
+            anyhow::bail!("HTTP JSON response exceeds {MAX_JSON_BYTES} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).context("parsing registry JSON")
 }
 
 #[cfg(test)]
@@ -492,5 +679,35 @@ mod tests {
             pick_platform_digest(&index, Some(&platform)).as_deref(),
             Some("sha256:v7")
         );
+    }
+
+    #[test]
+    fn platform_selection_normalizes_docker_architecture_names() {
+        let index = serde_json::json!({ "manifests": [
+            { "digest": "sha256:amd", "platform": {
+                "os": "linux", "architecture": "amd64"
+            } }
+        ] });
+        let platform = RegistryPlatform {
+            os: "linux".to_string(),
+            architecture: "x86_64".to_string(),
+            variant: None,
+        };
+        assert_eq!(
+            pick_platform_digest(&index, Some(&platform)).as_deref(),
+            Some("sha256:amd")
+        );
+    }
+
+    #[test]
+    fn token_url_preserves_existing_query_and_encodes_scope() {
+        let url = token_url(
+            "https://auth.example/token?audience=x",
+            "registry",
+            "repository:a/b:pull",
+        )
+        .unwrap();
+        assert!(url.as_str().contains("audience=x"));
+        assert!(url.as_str().contains("scope=repository%3Aa%2Fb%3Apull"));
     }
 }

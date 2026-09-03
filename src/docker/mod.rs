@@ -12,6 +12,32 @@ use bollard::query_parameters::{
 use bollard::{Docker, API_DEFAULT_VERSION};
 use futures_util::StreamExt;
 
+const DOCKER_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn daemon_call<T, F>(operation: &str, future: F) -> Result<T>
+where
+    F: std::future::Future<Output = std::result::Result<T, bollard::errors::Error>>,
+{
+    daemon_call_with_timeout(operation, DOCKER_OPERATION_TIMEOUT, future).await
+}
+
+async fn daemon_call_with_timeout<T, F>(
+    operation: &str,
+    timeout: std::time::Duration,
+    future: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = std::result::Result<T, bollard::errors::Error>>,
+{
+    match tokio::time::timeout(timeout, future).await {
+        Ok(result) => result.map_err(anyhow::Error::from),
+        Err(_) => Err(anyhow!(
+            "Docker {operation} timed out after {} seconds",
+            timeout.as_secs_f64()
+        )),
+    }
+}
+
 pub use model::{
     ApplyProgress, ApplyStage, ContainerInfo, DiskUsage, ImageInfo, StageState, UpdateInfo,
     UpdateStatus,
@@ -22,13 +48,18 @@ pub struct DockerClient {
     docker: Docker,
 }
 
+fn insecure_endpoint_warning(endpoint: &str) -> Option<&'static str> {
+    (endpoint.starts_with("tcp://") || endpoint.starts_with("http://")).then_some(
+        "Docker daemon traffic is unencrypted; prefer ssh:// or a TLS-protected endpoint",
+    )
+}
+
 impl DockerClient {
     /// Connect to the local daemon (socket / named pipe) with version negotiation.
     pub async fn connect_local() -> Result<Self> {
         let docker =
             Docker::connect_with_local_defaults().context("connecting to local Docker daemon")?;
-        let docker = docker
-            .negotiate_version()
+        let docker = daemon_call("API negotiation", docker.negotiate_version())
             .await
             .context("negotiating Docker API version")?;
         Ok(Self { docker })
@@ -44,6 +75,9 @@ impl DockerClient {
 
     /// Connect to an arbitrary endpoint: `unix://`, `tcp://`, `http://`, or `ssh://`.
     pub async fn connect(endpoint: &str) -> Result<Self> {
+        if let Some(warning) = insecure_endpoint_warning(endpoint) {
+            eprintln!("warning: {warning}: {endpoint}");
+        }
         let docker = if let Some(path) = endpoint.strip_prefix("unix://") {
             Docker::connect_with_socket(path, 120, API_DEFAULT_VERSION)
                 .with_context(|| format!("connecting to socket {path}"))?
@@ -58,8 +92,7 @@ impl DockerClient {
         } else {
             return Err(anyhow!("unsupported Docker endpoint: {endpoint}"));
         };
-        let docker = docker
-            .negotiate_version()
+        let docker = daemon_call("API negotiation", docker.negotiate_version())
             .await
             .context("negotiating Docker API version")?;
         Ok(Self { docker })
@@ -67,14 +100,14 @@ impl DockerClient {
 
     /// Return the daemon's API version string.
     pub async fn version(&self) -> Result<String> {
-        let v = self.docker.version().await?;
+        let v = daemon_call("version query", self.docker.version()).await?;
         Ok(v.api_version.unwrap_or_else(|| "unknown".to_string()))
     }
 
     /// List images. When `all` is false, intermediate images are hidden.
     pub async fn list_images(&self, all: bool) -> Result<Vec<ImageInfo>> {
         let options = ListImagesOptionsBuilder::default().all(all).build();
-        let images = self.docker.list_images(Some(options)).await?;
+        let images = daemon_call("image listing", self.docker.list_images(Some(options))).await?;
         Ok(images
             .into_iter()
             .map(|i| {
@@ -100,19 +133,26 @@ impl DockerClient {
         use bollard::query_parameters::InspectContainerOptions;
 
         let options = ListContainersOptionsBuilder::default().all(all).build();
-        let containers = self.docker.list_containers(Some(options)).await?;
+        let containers = daemon_call(
+            "container listing",
+            self.docker.list_containers(Some(options)),
+        )
+        .await?;
 
         let mut result = Vec::with_capacity(containers.len());
         for c in containers {
+            let labels = c.labels.clone().unwrap_or_default();
             let id = c.id.unwrap_or_default();
             let mut image = c.image.unwrap_or_default();
 
             // Recover a proper reference if the summary only gave an image id.
             if looks_like_image_id(&image) {
-                if let Ok(inspect) = self
-                    .docker
-                    .inspect_container(&id, None::<InspectContainerOptions>)
-                    .await
+                if let Ok(inspect) = daemon_call(
+                    "container inspection",
+                    self.docker
+                        .inspect_container(&id, None::<InspectContainerOptions>),
+                )
+                .await
                 {
                     if let Some(cfg_img) = inspect.config.and_then(|cfg| cfg.image) {
                         if !cfg_img.is_empty() && !looks_like_image_id(&cfg_img) {
@@ -134,6 +174,14 @@ impl DockerClient {
                 image_id: c.image_id.unwrap_or_default(),
                 state: c.state.map(|s| s.to_string()).unwrap_or_default(),
                 status: c.status.unwrap_or_default(),
+                compose_project: labels.get("com.docker.compose.project").cloned(),
+                compose_service: labels.get("com.docker.compose.service").cloned(),
+                updates_enabled: !labels
+                    .get("dockersmith.enable")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("false")),
+                auto_apply: labels
+                    .get("dockersmith.auto-apply")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true")),
             });
         }
         Ok(result)
@@ -141,7 +189,7 @@ impl DockerClient {
 
     /// Aggregate disk usage, computed like `docker system df`.
     pub async fn disk_usage(&self) -> Result<DiskUsage> {
-        let df = self.docker.df(None).await?;
+        let df = daemon_call("disk usage query", self.docker.df(None)).await?;
         Ok(compute_disk_usage(&df))
     }
 
@@ -156,21 +204,31 @@ impl DockerClient {
     /// container still on an old image is correctly flagged even after its tag was
     /// re-pulled. Never fails — failures are captured in the returned status.
     pub async fn check_update_detailed(&self, local_image: &str, registry_ref: &str) -> UpdateInfo {
-        let changelog_repo = crate::util::ImageRef::parse(registry_ref).guess_github_repo();
-
-        // Local image metadata (the image actually in use).
-        let local = match self.docker.inspect_image(local_image).await {
-            Ok(l) => l,
-            Err(e) => {
-                return UpdateInfo {
-                    status: UpdateStatus::Error(e.to_string()),
-                    changelog_repo,
-                    ..UpdateInfo::from_status(UpdateStatus::Error(String::new()))
-                };
+        let image_ref = match crate::util::ImageRef::try_parse(registry_ref) {
+            Ok(image_ref) => image_ref,
+            Err(error) => {
+                return UpdateInfo::from_status(UpdateStatus::Error(format!(
+                    "invalid image reference: {error}"
+                )));
             }
         };
+        let changelog_repo = image_ref.guess_github_repo();
+
+        // Local image metadata (the image actually in use).
+        let local =
+            match daemon_call("image inspection", self.docker.inspect_image(local_image)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    return UpdateInfo {
+                        status: UpdateStatus::Error(e.to_string()),
+                        changelog_repo,
+                        ..UpdateInfo::from_status(UpdateStatus::Error(String::new()))
+                    };
+                }
+            };
 
         let local_id = local.id.clone().unwrap_or_default();
+        let current_size = local.size;
         let current_date = local
             .created
             .as_ref()
@@ -184,8 +242,8 @@ impl DockerClient {
 
         let repo_digests = local.repo_digests.clone().unwrap_or_default();
 
-        // Without a registry reference or a local digest we cannot compare.
-        if repo_digests.is_empty() || looks_like_image_id(registry_ref) {
+        // Bare image IDs have no registry reference to query.
+        if looks_like_image_id(registry_ref) {
             return UpdateInfo {
                 status: UpdateStatus::LocalOnly,
                 current_version,
@@ -195,6 +253,8 @@ impl DockerClient {
                 latest_date: None,
                 local_id: Some(local_id),
                 remote_digest: None,
+                current_size,
+                remote_size: None,
                 checked_at: Some(chrono::Utc::now()),
             };
         }
@@ -203,23 +263,16 @@ impl DockerClient {
         // the registry's current digest (daemon distribution-inspect: robust across
         // image stores, multi-arch, and private registries via daemon credentials).
         let credentials = crate::registry::docker_credentials(registry_ref);
-        let (status, remote_digest) = match self
-            .docker
-            .inspect_registry_image(registry_ref, credentials)
-            .await
+        let (mut status, mut remote_digest) = match daemon_call(
+            "registry image inspection",
+            self.docker
+                .inspect_registry_image(registry_ref, credentials),
+        )
+        .await
         {
             Ok(remote) => match remote.descriptor.digest.filter(|d| !d.is_empty()) {
                 Some(remote_digest) => {
-                    let up_to_date = repo_digests.iter().any(|rd| {
-                        rd.rsplit_once('@')
-                            .map(|(_, d)| d == remote_digest)
-                            .unwrap_or(false)
-                    });
-                    let status = if up_to_date {
-                        UpdateStatus::UpToDate
-                    } else {
-                        UpdateStatus::UpdateAvailable
-                    };
+                    let status = classify_digest_status(&repo_digests, &remote_digest);
                     (status, Some(remote_digest))
                 }
                 None => (
@@ -233,9 +286,9 @@ impl DockerClient {
             Err(e) => (UpdateStatus::Error(format!("{e}")), None),
         };
 
-        // Best-effort enrichment is only needed when the remote digest differs.
-        // For a match, the local metadata already describes that same image.
-        let (latest_version, latest_date) = if status == UpdateStatus::UpdateAvailable {
+        // A daemon and registry may report the index and platform-manifest digest
+        // respectively. Resolve both before declaring a multi-arch image stale.
+        let remote_meta = if status == UpdateStatus::UpdateAvailable {
             let platform = self.docker.info().await.ok().and_then(|info| {
                 Some(crate::registry::RegistryPlatform {
                     os: info.os_type?,
@@ -243,14 +296,33 @@ impl DockerClient {
                     variant: None,
                 })
             });
-            match crate::registry::fetch_remote_meta(registry_ref, platform.as_ref()).await {
-                Ok(meta) => (meta.version, meta.created),
-                Err(_) => (None, None),
-            }
-        } else if status == UpdateStatus::UpToDate {
-            (current_version.clone(), current_date.clone())
+            crate::registry::fetch_remote_meta(registry_ref, platform.as_ref())
+                .await
+                .ok()
         } else {
-            (None, None)
+            None
+        };
+        if let Some(meta) = remote_meta.as_ref() {
+            let matching_digest = [
+                meta.index_digest.as_deref(),
+                meta.platform_digest.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|digest| repo_digests_match(&repo_digests, digest));
+            if let Some(digest) = matching_digest {
+                status = UpdateStatus::UpToDate;
+                remote_digest = Some(digest.to_string());
+            }
+        }
+
+        // For a match, the local metadata already describes that same image.
+        let (latest_version, latest_date, remote_size) = if status == UpdateStatus::UpToDate {
+            (current_version.clone(), current_date.clone(), current_size)
+        } else if let Some(meta) = remote_meta {
+            (meta.version, meta.created, meta.size)
+        } else {
+            (None, None, None)
         };
 
         UpdateInfo {
@@ -262,6 +334,8 @@ impl DockerClient {
             changelog_repo,
             local_id: Some(local_id),
             remote_digest,
+            current_size,
+            remote_size,
             checked_at: Some(chrono::Utc::now()),
         }
     }
@@ -270,47 +344,103 @@ impl DockerClient {
 
     /// Start a stopped container.
     pub async fn start_container(&self, id: &str) -> Result<()> {
-        self.docker
-            .start_container(id, None::<bollard::query_parameters::StartContainerOptions>)
-            .await?;
+        daemon_call(
+            "container start",
+            self.docker
+                .start_container(id, None::<bollard::query_parameters::StartContainerOptions>),
+        )
+        .await?;
         Ok(())
     }
 
     /// Stop a running container.
     pub async fn stop_container(&self, id: &str) -> Result<()> {
-        self.docker
-            .stop_container(id, None::<StopContainerOptions>)
-            .await?;
+        daemon_call(
+            "container stop",
+            self.docker.stop_container(id, None::<StopContainerOptions>),
+        )
+        .await?;
         Ok(())
     }
 
     /// Restart a container.
     pub async fn restart_container(&self, id: &str) -> Result<()> {
-        self.docker
-            .restart_container(id, None::<RestartContainerOptions>)
-            .await?;
+        daemon_call(
+            "container restart",
+            self.docker
+                .restart_container(id, None::<RestartContainerOptions>),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Pause a running container.
+    pub async fn pause_container(&self, id: &str) -> Result<()> {
+        daemon_call("container pause", self.docker.pause_container(id)).await?;
+        Ok(())
+    }
+
+    /// Resume a paused container.
+    pub async fn unpause_container(&self, id: &str) -> Result<()> {
+        daemon_call("container unpause", self.docker.unpause_container(id)).await?;
+        Ok(())
+    }
+
+    /// Send SIGKILL to a container.
+    pub async fn kill_container(&self, id: &str) -> Result<()> {
+        daemon_call(
+            "container kill",
+            self.docker
+                .kill_container(id, None::<bollard::query_parameters::KillContainerOptions>),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Rename a container without recreating it.
+    pub async fn rename_container(&self, id: &str, name: &str) -> Result<()> {
+        let options = bollard::query_parameters::RenameContainerOptionsBuilder::default()
+            .name(name)
+            .build();
+        daemon_call(
+            "container rename",
+            self.docker.rename_container(id, options),
+        )
+        .await?;
         Ok(())
     }
 
     /// Remove a container (force-stops if running).
     pub async fn remove_container(&self, id: &str) -> Result<()> {
         let options = RemoveContainerOptionsBuilder::default().force(true).build();
-        self.docker.remove_container(id, Some(options)).await?;
+        daemon_call(
+            "container removal",
+            self.docker.remove_container(id, Some(options)),
+        )
+        .await?;
         Ok(())
     }
 
     // ── Logs ───────────────────────────────────────────────────────────────
 
     /// Fetch the last `tail` lines of a container's logs as plain text.
-    pub async fn logs(&self, id: &str, tail: usize) -> Result<Vec<String>> {
+    pub async fn logs(&self, id: &str, tail: usize, timestamps: bool) -> Result<Vec<String>> {
+        let tail = tail.clamp(1, 10_000);
         let options = LogsOptionsBuilder::default()
             .stdout(true)
             .stderr(true)
+            .timestamps(timestamps)
             .tail(&tail.to_string())
             .build();
         let mut stream = self.docker.logs(id, Some(options));
         let mut lines = Vec::new();
-        while let Some(item) = stream.next().await {
+        loop {
+            let Some(item) = tokio::time::timeout(DOCKER_OPERATION_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| anyhow!("Docker log stream timed out"))?
+            else {
+                break;
+            };
             match item {
                 Ok(output) => {
                     let text = output.to_string();
@@ -318,6 +448,9 @@ impl DockerClient {
                         let clean = crate::util::strip_ansi(line);
                         if !clean.trim().is_empty() {
                             lines.push(clean);
+                            if lines.len() > tail {
+                                lines.remove(0);
+                            }
                         }
                     }
                 }
@@ -325,6 +458,48 @@ impl DockerClient {
             }
         }
         Ok(lines)
+    }
+
+    /// Follow container logs until the stream ends or cancellation is requested.
+    pub async fn follow_logs<F>(
+        &self,
+        id: &str,
+        tail: usize,
+        timestamps: bool,
+        mut on_line: F,
+        mut cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<()>
+    where
+        F: FnMut(String),
+    {
+        let options = LogsOptionsBuilder::default()
+            .stdout(true)
+            .stderr(true)
+            .follow(true)
+            .timestamps(timestamps)
+            .tail(&tail.clamp(0, 10_000).to_string())
+            .build();
+        let mut stream = self.docker.logs(id, Some(options));
+        loop {
+            tokio::select! {
+                _ = &mut cancel => return Ok(()),
+                _ = tokio::time::sleep(DOCKER_OPERATION_TIMEOUT) => {
+                    return Err(anyhow!("Docker log-follow stream timed out"));
+                }
+                item = stream.next() => match item {
+                    Some(Ok(output)) => {
+                        for line in output.to_string().split('\n') {
+                            let clean = crate::util::strip_ansi(line);
+                            if !clean.trim().is_empty() {
+                                on_line(clean);
+                            }
+                        }
+                    }
+                    Some(Err(error)) => return Err(error.into()),
+                    None => return Ok(()),
+                }
+            }
+        }
     }
 
     // ── Stats ──────────────────────────────────────────────────────────────
@@ -336,7 +511,10 @@ impl DockerClient {
             .one_shot(true)
             .build();
         let mut stream = self.docker.stats(id, Some(options));
-        if let Some(item) = stream.next().await {
+        if let Some(item) = tokio::time::timeout(DOCKER_OPERATION_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| anyhow!("Docker stats request timed out"))?
+        {
             let s = item?;
             return Ok(compute_stats(&s));
         }
@@ -355,43 +533,98 @@ impl DockerClient {
         let options = bollard::query_parameters::PruneImagesOptionsBuilder::default()
             .filters(&filters)
             .build();
-        let resp = self.docker.prune_images(Some(options)).await?;
+        let resp = daemon_call("image prune", self.docker.prune_images(Some(options))).await?;
         Ok(resp.space_reclaimed.unwrap_or(0))
     }
 
     /// Prune stopped containers. Returns space reclaimed in bytes.
     pub async fn prune_containers(&self) -> Result<i64> {
-        let resp = self
-            .docker
-            .prune_containers(None::<bollard::query_parameters::PruneContainersOptions>)
-            .await?;
+        let resp = daemon_call(
+            "container prune",
+            self.docker
+                .prune_containers(None::<bollard::query_parameters::PruneContainersOptions>),
+        )
+        .await?;
         Ok(resp.space_reclaimed.unwrap_or(0))
     }
 
     /// Prune unused volumes. Returns space reclaimed in bytes.
     pub async fn prune_volumes(&self) -> Result<i64> {
-        let resp = self
-            .docker
-            .prune_volumes(None::<bollard::query_parameters::PruneVolumesOptions>)
-            .await?;
+        let resp = daemon_call(
+            "volume prune",
+            self.docker
+                .prune_volumes(None::<bollard::query_parameters::PruneVolumesOptions>),
+        )
+        .await?;
         Ok(resp.space_reclaimed.unwrap_or(0))
     }
 
     /// Prune the build cache. Returns space reclaimed in bytes.
     pub async fn prune_build_cache(&self) -> Result<i64> {
-        let resp = self
-            .docker
-            .prune_build(None::<bollard::query_parameters::PruneBuildOptions>)
-            .await?;
+        let resp = daemon_call(
+            "build-cache prune",
+            self.docker
+                .prune_build(None::<bollard::query_parameters::PruneBuildOptions>),
+        )
+        .await?;
         Ok(resp.space_reclaimed.unwrap_or(0) as i64)
     }
 
     // ── Pull ───────────────────────────────────────────────────────────────
 
+    /// Add a repository/tag reference to an image.
+    pub async fn tag_image(&self, image: &str, target: &str) -> Result<()> {
+        crate::util::ImageRef::try_parse(target).context("invalid target image reference")?;
+        let (repo, tag) = split_ref_for_pull(target);
+        let options = bollard::query_parameters::TagImageOptionsBuilder::default()
+            .repo(&repo)
+            .tag(tag.as_deref().unwrap_or("latest"))
+            .build();
+        daemon_call("image tag", self.docker.tag_image(image, Some(options))).await?;
+        Ok(())
+    }
+
+    /// Push an image reference, streaming daemon progress messages.
+    pub async fn push_image<F: FnMut(String)>(
+        &self,
+        image: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        mut on_progress: F,
+    ) -> Result<()> {
+        crate::util::ImageRef::try_parse(image).context("invalid image reference")?;
+        let (repo, tag) = split_ref_for_pull(image);
+        let options = bollard::query_parameters::PushImageOptionsBuilder::default()
+            .tag(tag.as_deref().unwrap_or("latest"))
+            .build();
+        let credentials = crate::registry::docker_credentials(image);
+        let mut stream = self.docker.push_image(&repo, Some(options), credentials);
+        loop {
+            let Some(item) = tokio::time::timeout(DOCKER_OPERATION_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| anyhow!("Docker image push timed out"))?
+            else {
+                break;
+            };
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("operation cancelled");
+            }
+            let info = item?;
+            if let Some(error) = info.error.filter(|error| !error.is_empty()) {
+                anyhow::bail!("image push failed: {error}");
+            }
+            if let Some(status) = info.status {
+                let progress = info.progress.unwrap_or_default();
+                on_progress(format!("{status} {progress}").trim().to_string());
+            }
+        }
+        Ok(())
+    }
+
     /// Pull the latest version of an image, streaming progress lines to `on_progress`.
     pub async fn pull_image<F: FnMut(String)>(
         &self,
         image: &str,
+        cancel: &std::sync::atomic::AtomicBool,
         mut on_progress: F,
     ) -> Result<()> {
         let (from_image, tag) = split_ref_for_pull(image);
@@ -403,8 +636,20 @@ impl DockerClient {
         let options = builder.build();
         let credentials = crate::registry::docker_credentials(image);
         let mut stream = self.docker.create_image(Some(options), None, credentials);
-        while let Some(item) = stream.next().await {
+        loop {
+            let Some(item) = tokio::time::timeout(DOCKER_OPERATION_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| anyhow!("Docker image pull timed out"))?
+            else {
+                break;
+            };
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("operation cancelled");
+            }
             let info = item?;
+            if let Some(error) = info.error.filter(|error| !error.is_empty()) {
+                return Err(anyhow!("image pull failed: {error}"));
+            }
             if let Some(status) = info.status {
                 let progress = info.progress.unwrap_or_default();
                 on_progress(format!("{status} {progress}").trim().to_string());
@@ -428,6 +673,8 @@ impl DockerClient {
         &self,
         id: &str,
         image: &str,
+        health_timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
         mut report: F,
     ) -> Result<()> {
         use bollard::query_parameters::{
@@ -450,10 +697,12 @@ impl DockerClient {
 
         // 1. Inspect.
         report(Stage(St::Inspect, SS::Start));
-        let inspect = match self
-            .docker
-            .inspect_container(id, None::<InspectContainerOptions>)
-            .await
+        let inspect = match daemon_call(
+            "container inspection",
+            self.docker
+                .inspect_container(id, None::<InspectContainerOptions>),
+        )
+        .await
         {
             Ok(v) => {
                 report(Stage(St::Inspect, SS::Done));
@@ -481,6 +730,16 @@ impl DockerClient {
                 "container has no config to preserve".to_string()
             );
         };
+        let originally_running = inspect
+            .state
+            .as_ref()
+            .and_then(|state| state.running)
+            .unwrap_or(false);
+        let has_healthcheck = config
+            .healthcheck
+            .as_ref()
+            .and_then(|healthcheck| healthcheck.test.as_ref())
+            .is_some_and(|test| !test.is_empty() && test.as_slice() != ["NONE"]);
         let host_config = inspect.host_config.clone();
         let networks = inspect.network_settings.and_then(|n| n.networks);
 
@@ -496,21 +755,41 @@ impl DockerClient {
         }
 
         // Resolve a moving tag once and pull/recreate from that immutable digest.
-        let pull_reference = match self
-            .docker
-            .inspect_registry_image(image, crate::registry::docker_credentials(image))
-            .await
-            .ok()
-            .and_then(|remote| remote.descriptor.digest)
-            .filter(|digest| !digest.is_empty())
+        let pull_reference = if image
+            .rsplit_once('@')
+            .is_some_and(|(_, digest)| !digest.is_empty())
         {
-            Some(digest) => pin_reference(image, &digest),
-            None => image.to_string(),
+            image.to_string()
+        } else {
+            match daemon_call(
+                "registry image inspection",
+                self.docker
+                    .inspect_registry_image(image, crate::registry::docker_credentials(image)),
+            )
+            .await
+            {
+                Ok(remote) => match remote.descriptor.digest.filter(|digest| !digest.is_empty()) {
+                    Some(digest) => pin_reference(image, &digest),
+                    None => fail!(
+                        report,
+                        St::Inspect,
+                        "registry returned no digest; refusing a mutable-tag update".to_string()
+                    ),
+                },
+                Err(error) => fail!(
+                    report,
+                    St::Inspect,
+                    format!("resolving immutable image digest failed: {error}")
+                ),
+            }
         };
 
         // 2. Pull the new image (streaming detail lines).
         report(Stage(St::Pull, SS::Start));
-        if let Err(e) = self.pull_image(&pull_reference, |l| report(Log(l))).await {
+        if let Err(e) = self
+            .pull_image(&pull_reference, cancel, |l| report(Log(l)))
+            .await
+        {
             fail!(report, St::Pull, format!("pull failed: {e:#}"));
         }
         report(Stage(St::Pull, SS::Done));
@@ -521,7 +800,7 @@ impl DockerClient {
                 Ok(b) => b,
                 Err(e) => fail!(report, St::Create, format!("building create spec: {e}")),
             };
-        body.image = Some(pull_reference);
+        body.image = Some(pull_reference.clone());
         body.host_config = host_config;
         if let Some(nets) = networks {
             body.networking_config = Some(bollard::models::NetworkingConfig {
@@ -529,13 +808,27 @@ impl DockerClient {
             });
         }
 
-        // 3. Stop old container (non-fatal if already stopped).
+        // 3. Stop the old container when it was running.
         report(Stage(St::Stop, SS::Start));
-        let _ = self
-            .docker
-            .stop_container(id, None::<StopContainerOptions>)
-            .await;
+        if originally_running {
+            if let Err(error) = daemon_call(
+                "container stop",
+                self.docker.stop_container(id, None::<StopContainerOptions>),
+            )
+            .await
+            {
+                fail!(report, St::Stop, format!("stop failed: {error}"));
+            }
+        }
         report(Stage(St::Stop, SS::Done));
+
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            fail!(
+                report,
+                St::Rename,
+                "update cancelled before rename".to_string()
+            );
+        }
 
         // 4. Rename old container aside (point of no return once done).
         report(Stage(St::Rename, SS::Start));
@@ -546,15 +839,16 @@ impl DockerClient {
             .take(12)
             .collect();
         let backup = format!("{name}_dockersmith_old_{backup_suffix}");
-        if let Err(e) = self
-            .docker
-            .rename_container(
+        if let Err(e) = daemon_call(
+            "container rename",
+            self.docker.rename_container(
                 id,
                 RenameContainerOptionsBuilder::default()
                     .name(&backup)
                     .build(),
-            )
-            .await
+            ),
+        )
+        .await
         {
             fail!(report, St::Rename, format!("rename failed: {e}"));
         }
@@ -568,31 +862,89 @@ impl DockerClient {
                 let m: String = $msg;
                 $report(Stage($stage, SS::Failed(m.clone())));
                 $report(Stage(St::Rollback, SS::Start));
-                let _ = self
-                    .docker
-                    .remove_container(&name, Some(force_remove.clone()))
-                    .await;
-                let _ = self
-                    .docker
-                    .rename_container(
+                let mut rollback_errors = Vec::new();
+                if let Err(error) = daemon_call(
+                    "replacement removal",
+                    self.docker
+                        .remove_container(&name, Some(force_remove.clone())),
+                )
+                .await
+                {
+                    let message = error.to_string();
+                    if !message.contains("No such container") && !message.contains("404") {
+                        rollback_errors.push(format!("remove replacement: {message}"));
+                    }
+                }
+                if let Err(error) = daemon_call(
+                    "backup restoration",
+                    self.docker.rename_container(
                         &backup,
                         RenameContainerOptionsBuilder::default().name(&name).build(),
+                    ),
+                )
+                .await
+                {
+                    rollback_errors.push(format!("restore name: {error}"));
+                }
+                if originally_running {
+                    if let Err(error) = daemon_call(
+                        "original container restart",
+                        self.docker
+                            .start_container(&name, None::<StartContainerOptions>),
                     )
-                    .await;
-                let _ = self
-                    .docker
-                    .start_container(&name, None::<StartContainerOptions>)
-                    .await;
-                $report(Stage(St::Rollback, SS::Done));
-                $report(Stage(St::Done, SS::Failed(m.clone())));
-                return Err(anyhow!(m));
+                    .await
+                    {
+                        rollback_errors.push(format!("restart original: {error}"));
+                    }
+                }
+                match daemon_call(
+                    "rollback verification",
+                    self.docker
+                        .inspect_container(&name, None::<InspectContainerOptions>),
+                )
+                .await
+                {
+                    Ok(restored) => {
+                        let running = restored
+                            .state
+                            .as_ref()
+                            .and_then(|state| state.running)
+                            .unwrap_or(false);
+                        if running != originally_running {
+                            rollback_errors.push(format!(
+                                "restored run state mismatch (expected {originally_running}, got {running})"
+                            ));
+                        }
+                    }
+                    Err(error) => rollback_errors.push(format!("verify original: {error}")),
+                }
+                if rollback_errors.is_empty() {
+                    $report(Stage(St::Rollback, SS::Done));
+                    $report(Stage(St::Done, SS::Failed(m.clone())));
+                    return Err(anyhow!(m));
+                }
+                let rollback_message = format!(
+                    "{m}; rollback incomplete: {}",
+                    rollback_errors.join("; ")
+                );
+                $report(Stage(
+                    St::Rollback,
+                    SS::Failed(rollback_message.clone()),
+                ));
+                $report(Stage(St::Done, SS::Failed(rollback_message.clone())));
+                return Err(anyhow!(rollback_message));
             }};
         }
 
         // 5. Create new container.
         report(Stage(St::Create, SS::Start));
         let create_opts = CreateContainerOptionsBuilder::default().name(&name).build();
-        let created = match self.docker.create_container(Some(create_opts), body).await {
+        let created = match daemon_call(
+            "container creation",
+            self.docker.create_container(Some(create_opts), body),
+        )
+        .await
+        {
             Ok(c) => {
                 report(Stage(St::Create, SS::Done));
                 c
@@ -600,14 +952,18 @@ impl DockerClient {
             Err(e) => rollback!(report, St::Create, format!("create failed: {e}")),
         };
 
-        // 6. Start new container.
+        // 6. Restore the original run state.
         report(Stage(St::Start, SS::Start));
-        if let Err(e) = self
-            .docker
-            .start_container(&created.id, None::<StartContainerOptions>)
+        if originally_running {
+            if let Err(e) = daemon_call(
+                "replacement container start",
+                self.docker
+                    .start_container(&created.id, None::<StartContainerOptions>),
+            )
             .await
-        {
-            rollback!(report, St::Start, format!("start failed: {e}"));
+            {
+                rollback!(report, St::Start, format!("start failed: {e}"));
+            }
         }
         report(Stage(St::Start, SS::Done));
 
@@ -616,24 +972,56 @@ impl DockerClient {
         //    just confirm it is still running after a short grace period. Roll back
         //    on failure (catch immediate crash-loops).
         report(Stage(St::Verify, SS::Start));
-        let has_healthcheck = self
-            .docker
-            .inspect_container(&created.id, None::<InspectContainerOptions>)
-            .await
-            .ok()
-            .and_then(|i| i.config)
-            .and_then(|c| c.healthcheck)
-            .and_then(|h| h.test)
-            .map(|t| !t.is_empty() && t != ["NONE"])
-            .unwrap_or(false);
-        let healthy = if has_healthcheck {
-            self.wait_for_health(&created.id).await
+        let expected_image_id = match daemon_call(
+            "pulled image inspection",
+            self.docker.inspect_image(&pull_reference),
+        )
+        .await
+        {
+            Ok(image) => image.id,
+            Err(error) => rollback!(
+                report,
+                St::Verify,
+                format!("inspecting pulled image failed: {error}")
+            ),
+        };
+        let created_inspect = match daemon_call(
+            "replacement container inspection",
+            self.docker
+                .inspect_container(&created.id, None::<InspectContainerOptions>),
+        )
+        .await
+        {
+            Ok(container) => container,
+            Err(error) => rollback!(
+                report,
+                St::Verify,
+                format!("inspecting replacement container failed: {error}")
+            ),
+        };
+        if expected_image_id.is_none() || created_inspect.image != expected_image_id {
+            rollback!(
+                report,
+                St::Verify,
+                "replacement container does not use the pulled image".to_string()
+            );
+        }
+        let healthy = if !originally_running {
+            !created_inspect
+                .state
+                .as_ref()
+                .and_then(|state| state.running)
+                .unwrap_or(false)
+        } else if has_healthcheck {
+            self.wait_for_health(&created.id, health_timeout).await
         } else {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            match self
-                .docker
-                .inspect_container(&created.id, None::<InspectContainerOptions>)
-                .await
+            match daemon_call(
+                "replacement verification",
+                self.docker
+                    .inspect_container(&created.id, None::<InspectContainerOptions>),
+            )
+            .await
             {
                 Ok(info) => info.state.as_ref().and_then(|s| s.running).unwrap_or(false),
                 Err(_) => false,
@@ -643,10 +1031,6 @@ impl DockerClient {
             report(Log(
                 "new container did not stay healthy after start".to_string()
             ));
-            let _ = self
-                .docker
-                .remove_container(&created.id, Some(force_remove.clone()))
-                .await;
             rollback!(
                 report,
                 St::Verify,
@@ -655,12 +1039,29 @@ impl DockerClient {
         }
         report(Stage(St::Verify, SS::Done));
 
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            rollback!(
+                report,
+                St::Cleanup,
+                "update cancelled before backup cleanup".to_string()
+            );
+        }
+
         // 8. Remove the old backup container.
         report(Stage(St::Cleanup, SS::Start));
-        let _ = self
-            .docker
-            .remove_container(&backup, Some(force_remove))
-            .await;
+        if let Err(error) = daemon_call(
+            "backup cleanup",
+            self.docker.remove_container(&backup, Some(force_remove)),
+        )
+        .await
+        {
+            let message = format!(
+                "replacement is active, but removing backup container `{backup}` failed: {error}"
+            );
+            report(Stage(St::Cleanup, SS::Failed(message.clone())));
+            report(Stage(St::Done, SS::Failed(message.clone())));
+            return Err(anyhow!(message));
+        }
         report(Stage(St::Cleanup, SS::Done));
 
         report(Stage(St::Done, SS::Done));
@@ -668,19 +1069,20 @@ impl DockerClient {
     }
 
     /// Poll a container's healthcheck until it reports healthy/unhealthy, it stops
-    /// running, or a 30-second timeout elapses. A container still "starting" at the
-    /// deadline is accepted (it is up, just slow to report). Returns `false` only on
-    /// an explicit unhealthy status or if the container stopped.
-    async fn wait_for_health(&self, id: &str) -> bool {
+    /// running, or the configured timeout elapses. A container still "starting" at the
+    /// deadline is rejected because readiness was never established.
+    async fn wait_for_health(&self, id: &str, timeout: std::time::Duration) -> bool {
         use bollard::models::HealthStatusEnum;
         use bollard::query_parameters::InspectContainerOptions;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + timeout;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            let state = match self
-                .docker
-                .inspect_container(id, None::<InspectContainerOptions>)
-                .await
+            let state = match daemon_call(
+                "health inspection",
+                self.docker
+                    .inspect_container(id, None::<InspectContainerOptions>),
+            )
+            .await
             {
                 Ok(info) => info.state,
                 Err(_) => return false,
@@ -697,7 +1099,7 @@ impl DockerClient {
                 Some(HealthStatusEnum::UNHEALTHY) => return false,
                 _ => {
                     if std::time::Instant::now() >= deadline {
-                        return true;
+                        return false;
                     }
                 }
             }
@@ -706,23 +1108,27 @@ impl DockerClient {
 
     /// Remove an image by id or reference. Returns an error if a container uses it.
     pub async fn remove_image(&self, image: &str) -> Result<()> {
-        self.docker
-            .remove_image(
+        daemon_call(
+            "image removal",
+            self.docker.remove_image(
                 image,
                 None::<bollard::query_parameters::RemoveImageOptions>,
                 None,
-            )
-            .await?;
+            ),
+        )
+        .await?;
         Ok(())
     }
 
     /// Inspect a container and return `(label, value)` detail pairs for a details pane.
     pub async fn container_details(&self, id: &str) -> Result<Vec<(String, String)>> {
         use bollard::query_parameters::InspectContainerOptions;
-        let c = self
-            .docker
-            .inspect_container(id, None::<InspectContainerOptions>)
-            .await?;
+        let c = daemon_call(
+            "container inspection",
+            self.docker
+                .inspect_container(id, None::<InspectContainerOptions>),
+        )
+        .await?;
 
         let mut out: Vec<(String, String)> = Vec::new();
         if let Some(image) = c.config.as_ref().and_then(|cfg| cfg.image.clone()) {
@@ -738,6 +1144,14 @@ impl DockerClient {
         }
         if let Some(created) = &c.created {
             out.push(("created".to_string(), created.chars().take(19).collect()));
+        }
+        if let Some(labels) = c.config.as_ref().and_then(|config| config.labels.as_ref()) {
+            if let Some(project) = labels.get("com.docker.compose.project") {
+                out.push(("project".to_string(), project.clone()));
+            }
+            if let Some(service) = labels.get("com.docker.compose.service") {
+                out.push(("service".to_string(), service.clone()));
+            }
         }
 
         if let Some(host) = &c.host_config {
@@ -800,6 +1214,64 @@ impl DockerClient {
 
         Ok(out)
     }
+
+    /// Inspect an image and include its layer history in display-ready pairs.
+    pub async fn image_details(&self, image: &str) -> Result<Vec<(String, String)>> {
+        let inspected = daemon_call("image inspection", self.docker.inspect_image(image)).await?;
+        let mut out = Vec::new();
+        if let Some(id) = inspected.id {
+            out.push(("id".to_string(), id));
+        }
+        if let Some(tags) = inspected.repo_tags.filter(|tags| !tags.is_empty()) {
+            out.push(("tags".to_string(), tags.join("\n")));
+        }
+        if let Some(digests) = inspected.repo_digests.filter(|digests| !digests.is_empty()) {
+            out.push(("digests".to_string(), digests.join("\n")));
+        }
+        if let Some(created) = inspected.created {
+            out.push(("created".to_string(), created.chars().take(19).collect()));
+        }
+        if let Some(size) = inspected.size {
+            out.push(("size".to_string(), crate::util::format_bytes(size)));
+        }
+        if let Some(architecture) = inspected.architecture {
+            out.push(("arch".to_string(), architecture));
+        }
+        if let Some(os) = inspected.os {
+            out.push(("os".to_string(), os));
+        }
+        let history = daemon_call("image history", self.docker.image_history(image)).await?;
+        let layers: Vec<String> = history
+            .into_iter()
+            .map(|layer| {
+                let command = layer.created_by;
+                format!("{:>9}  {command}", crate::util::format_bytes(layer.size))
+            })
+            .collect();
+        if !layers.is_empty() {
+            out.push(("layers".to_string(), layers.join("\n")));
+        }
+        Ok(out)
+    }
+}
+
+fn repo_digests_match(local: &[String], remote: &str) -> bool {
+    local.iter().any(|digest| {
+        digest
+            .rsplit_once('@')
+            .map(|(_, value)| value == remote)
+            .unwrap_or(false)
+    })
+}
+
+fn classify_digest_status(local: &[String], remote: &str) -> UpdateStatus {
+    if local.is_empty() {
+        UpdateStatus::ComparisonUnavailable
+    } else if repo_digests_match(local, remote) {
+        UpdateStatus::UpToDate
+    } else {
+        UpdateStatus::UpdateAvailable
+    }
 }
 
 /// A single stats sample.
@@ -811,6 +1283,10 @@ pub struct ContainerStats {
     pub mem_usage: i64,
     /// Memory limit in bytes.
     pub mem_limit: i64,
+    pub network_rx: i64,
+    pub network_tx: i64,
+    pub block_read: i64,
+    pub block_write: i64,
 }
 
 impl ContainerStats {
@@ -853,10 +1329,41 @@ fn compute_stats(s: &bollard::models::ContainerStatsResponse) -> ContainerStats 
     let mem_usage = mem.and_then(|m| m.usage).unwrap_or(0) as i64;
     let mem_limit = mem.and_then(|m| m.limit).unwrap_or(0) as i64;
 
+    let (network_rx, network_tx) = s
+        .networks
+        .as_ref()
+        .map(|networks| {
+            networks.values().fold((0i64, 0i64), |(rx, tx), network| {
+                (
+                    rx.saturating_add(network.rx_bytes.unwrap_or(0) as i64),
+                    tx.saturating_add(network.tx_bytes.unwrap_or(0) as i64),
+                )
+            })
+        })
+        .unwrap_or_default();
+    let (block_read, block_write) = s
+        .blkio_stats
+        .as_ref()
+        .and_then(|stats| stats.io_service_bytes_recursive.as_ref())
+        .map(|entries| {
+            entries.iter().fold((0i64, 0i64), |(read, write), entry| {
+                match entry.op.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    Some("read") => (read.saturating_add(entry.value.unwrap_or(0) as i64), write),
+                    Some("write") => (read, write.saturating_add(entry.value.unwrap_or(0) as i64)),
+                    _ => (read, write),
+                }
+            })
+        })
+        .unwrap_or_default();
+
     ContainerStats {
         cpu_percent,
         mem_usage,
         mem_limit,
+        network_rx,
+        network_tx,
+        block_read,
+        block_write,
     }
 }
 
@@ -987,6 +1494,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn warns_only_for_plaintext_remote_endpoints() {
+        assert!(insecure_endpoint_warning("tcp://docker.example:2375").is_some());
+        assert!(insecure_endpoint_warning("http://docker.example:2375").is_some());
+        assert!(insecure_endpoint_warning("ssh://docker.example").is_none());
+        assert!(insecure_endpoint_warning("unix:///var/run/docker.sock").is_none());
+    }
+
+    #[tokio::test]
+    async fn daemon_call_reports_timeout() {
+        let pending = std::future::pending::<std::result::Result<(), bollard::errors::Error>>();
+        let error = daemon_call_with_timeout(
+            "test operation",
+            std::time::Duration::from_millis(1),
+            pending,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("test operation timed out"));
+    }
+
+    #[test]
     fn digest_pull_does_not_turn_digest_into_a_tag() {
         assert_eq!(
             split_ref_for_pull("example/app@sha256:abc"),
@@ -1006,5 +1534,21 @@ mod tests {
     fn hexadecimal_repository_name_is_not_an_image_id() {
         assert!(!looks_like_image_id("abcdef123456"));
         assert!(looks_like_image_id(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn digest_status_distinguishes_missing_local_digest() {
+        assert_eq!(
+            classify_digest_status(&[], "sha256:remote"),
+            UpdateStatus::ComparisonUnavailable
+        );
+        assert_eq!(
+            classify_digest_status(&["example/app@sha256:remote".to_string()], "sha256:remote"),
+            UpdateStatus::UpToDate
+        );
+        assert_eq!(
+            classify_digest_status(&["example/app@sha256:local".to_string()], "sha256:remote"),
+            UpdateStatus::UpdateAvailable
+        );
     }
 }

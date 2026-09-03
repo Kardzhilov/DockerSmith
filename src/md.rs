@@ -88,8 +88,8 @@ impl<'t> Renderer<'t> {
             Event::End(tag) => self.end(tag),
             Event::Text(t) => {
                 if self.in_code_block {
-                    for line in t.split('\n') {
-                        // Drop a trailing empty split from a final newline.
+                    let text = t.as_ref().strip_suffix('\n').unwrap_or(t.as_ref());
+                    for line in text.split('\n') {
                         self.lines.push(Line::from(Span::styled(
                             format!("  {line}"),
                             Style::default().fg(self.theme.secondary),
