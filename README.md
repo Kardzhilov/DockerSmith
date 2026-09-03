@@ -12,7 +12,7 @@ all from your keyboard *and* mouse.
 ![Platform: Linux/macOS](https://img.shields.io/badge/platform-linux%20%7C%20macOS-565f89)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-e0af68?logo=rust&logoColor=white)
 
-<img src="docs/screenshots/images.svg" alt="DockerSmith — Images view" width="840">
+<img src="docs/screenshots/dockersmith.gif" alt="DockerSmith cycling through images, containers, disk usage, and update progress" width="840">
 
 </div>
 
@@ -22,9 +22,13 @@ the Docker socket. Only the interactive-shell action delegates terminal attachme
 to the installed `docker` CLI.
 
 > [!NOTE]
-> The data in every screenshot below is fictional — none of it comes from a real host.
+> The data in the animation and screenshots is fictional — none of it comes from a real host.
 
 ## 📸 Screenshots
+
+**Images** — versions, origins, sizes, and available updates:
+
+<img src="docs/screenshots/images.svg" alt="DockerSmith — Images view" width="840">
 
 **Containers** — live CPU/memory and per-container update status:
 

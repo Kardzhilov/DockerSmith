@@ -1,68 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 360" font-family="'JetBrains Mono','Fira Code',ui-monospace,'Cascadia Code',monospace" font-size="15">
-  <rect x="1" y="1" width="938" height="358" rx="12" fill="#16161e" stroke="#2a2e42"/>
-  <circle cx="26" cy="26" r="6" fill="#f7768e"/>
-  <circle cx="46" cy="26" r="6" fill="#e0af68"/>
-  <circle cx="66" cy="26" r="6" fill="#9ece6a"/>
-  <text x="470" y="31" fill="#565f89" text-anchor="middle">DockerSmith 1.2.0</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 620" font-family="'JetBrains Mono','Fira Code','Cascadia Mono',monospace" font-size="16">
+  <rect x="1" y="1" width="1278" height="618" rx="10" fill="#16161e" stroke="#414868" stroke-width="2"/>
+  <circle cx="25" cy="25" r="6" fill="#f7768e"/><circle cx="45" cy="25" r="6" fill="#e0af68"/><circle cx="65" cy="25" r="6" fill="#9ece6a"/>
+  <text x="640" y="30" fill="#a9b1d6" text-anchor="middle">DockerSmith</text>
+  <rect x="24" y="48" width="1232" height="52" fill="#1a1b26" stroke="#414868"/>
+  <rect x="38" y="43" width="220" height="18" fill="#1a1b26"/><text x="44" y="57" fill="#7aa2f7" font-weight="bold">DockerSmith · production</text>
+  <text x="44" y="82"><tspan fill="#a9b1d6"> Images </tspan><tspan fill="#414868">│</tspan><tspan fill="#a9b1d6"> Containers </tspan><tspan fill="#414868">│</tspan><tspan fill="#7aa2f7" font-weight="bold"> Space </tspan></text>
 
-  <!-- tab bar -->
-  <text x="34" y="66" fill="#565f89">Images</text>
-  <text x="126" y="66" fill="#565f89">Containers</text>
-  <rect x="230" y="48" width="70" height="26" rx="6" fill="#20233a"/>
-  <text x="238" y="66" fill="#7aa2f7" font-weight="bold">Space</text>
-  <line x1="20" y1="84" x2="920" y2="84" stroke="#2a2e42"/>
+  <rect x="24" y="110" width="1232" height="410" fill="#16161e" stroke="#414868"/>
+  <rect x="34" y="105" width="314" height="18" fill="#16161e"/><text x="38" y="119" fill="#9ece6a"> Disk usage (docker system df) </text>
+  <text x="44" y="148" fill="#9ece6a" font-weight="bold">TYPE</text><text x="184" y="148" fill="#9ece6a" font-weight="bold">TOTAL</text><text x="314" y="148" fill="#9ece6a" font-weight="bold">RECLAIMABLE</text><text x="454" y="148" fill="#9ece6a" font-weight="bold">ITEMS (ACTIVE)</text><text x="614" y="148" fill="#9ece6a" font-weight="bold">RECLAIMABLE %</text>
 
-  <text x="28" y="108" fill="#9ece6a" font-weight="bold">Disk usage (docker system df)</text>
+  <g fill="#c0caf5">
+    <text x="44" y="181">Images</text><text x="184" y="181">3.84 GB</text><text x="314" y="181" fill="#e0af68">1.12 GB</text><text x="454" y="181">8 (7)</text><text x="614" y="181"><tspan fill="#e0af68">██████</tspan><tspan fill="#414868">░░░░░░░░░░░░░░  29%</tspan></text>
+    <text x="44" y="205">Containers</text><text x="184" y="205">612 MB</text><text x="314" y="205" fill="#e0af68">84 MB</text><text x="454" y="205">7 (6)</text><text x="614" y="205"><tspan fill="#e0af68">███</tspan><tspan fill="#414868">░░░░░░░░░░░░░░░░░  14%</tspan></text>
+    <text x="44" y="229">Volumes</text><text x="184" y="229">1.46 GB</text><text x="314" y="229" fill="#e0af68">320 MB</text><text x="454" y="229">5 (4)</text><text x="614" y="229"><tspan fill="#e0af68">████</tspan><tspan fill="#414868">░░░░░░░░░░░░░░░░  21%</tspan></text>
+    <text x="44" y="253">Build cache</text><text x="184" y="253">5.20 GB</text><text x="314" y="253" fill="#e0af68">4.72 GB</text><text x="454" y="253">64 (9)</text><text x="614" y="253"><tspan fill="#e0af68">██████████████████</tspan><tspan fill="#414868">░░  91%</tspan></text>
+  </g>
+  <text x="44" y="490" fill="#9ece6a">TOTAL RECLAIMABLE: </text><text x="220" y="490" fill="#e0af68" font-weight="bold">6.24 GB</text><text x="310" y="490" fill="#414868">press </text><text x="366" y="490" fill="#7aa2f7">p</text><text x="378" y="490" fill="#414868"> to prune</text>
 
-  <!-- header -->
-  <text x="28"  y="140" fill="#9ece6a" font-weight="bold">TYPE</text>
-  <text x="180" y="140" fill="#9ece6a" font-weight="bold">TOTAL</text>
-  <text x="300" y="140" fill="#9ece6a" font-weight="bold">RECLAIMABLE</text>
-  <text x="450" y="140" fill="#9ece6a" font-weight="bold">ITEMS</text>
-  <text x="540" y="140" fill="#9ece6a" font-weight="bold">RECLAIMABLE</text>
-
-  <!-- Images -->
-  <text x="28"  y="172" fill="#c0caf5">Images</text>
-  <text x="180" y="172" fill="#c0caf5">4.20 GB</text>
-  <text x="300" y="172" fill="#e0af68">1.10 GB</text>
-  <text x="450" y="172" fill="#c0caf5">12</text>
-  <rect x="540" y="160" width="270" height="14" rx="3" fill="#2a2e42"/>
-  <rect x="540" y="160" width="70"  height="14" rx="3" fill="#e0af68"/>
-  <text x="822" y="172" fill="#565f89">26%</text>
-
-  <!-- Containers -->
-  <text x="28"  y="204" fill="#c0caf5">Containers</text>
-  <text x="180" y="204" fill="#c0caf5">320 MB</text>
-  <text x="300" y="204" fill="#e0af68">90 MB</text>
-  <text x="450" y="204" fill="#c0caf5">6</text>
-  <rect x="540" y="192" width="270" height="14" rx="3" fill="#2a2e42"/>
-  <rect x="540" y="192" width="76"  height="14" rx="3" fill="#e0af68"/>
-  <text x="822" y="204" fill="#565f89">28%</text>
-
-  <!-- Volumes -->
-  <text x="28"  y="236" fill="#c0caf5">Volumes</text>
-  <text x="180" y="236" fill="#c0caf5">1.80 GB</text>
-  <text x="300" y="236" fill="#e0af68">0 B</text>
-  <text x="450" y="236" fill="#c0caf5">4</text>
-  <rect x="540" y="224" width="270" height="14" rx="3" fill="#2a2e42"/>
-  <text x="822" y="236" fill="#565f89">0%</text>
-
-  <!-- Build cache -->
-  <text x="28"  y="268" fill="#c0caf5">Build cache</text>
-  <text x="180" y="268" fill="#c0caf5">6.40 GB</text>
-  <text x="300" y="268" fill="#e0af68">5.90 GB</text>
-  <text x="450" y="268" fill="#c0caf5">88</text>
-  <rect x="540" y="256" width="270" height="14" rx="3" fill="#2a2e42"/>
-  <rect x="540" y="256" width="248" height="14" rx="3" fill="#e0af68"/>
-  <text x="822" y="268" fill="#565f89">92%</text>
-
-  <!-- summary -->
-  <text x="28" y="306" fill="#9ece6a">TOTAL RECLAIMABLE: </text>
-  <text x="232" y="306" fill="#e0af68" font-weight="bold">7.08 GB</text>
-  <text x="330" y="306" fill="#565f89">press </text>
-  <text x="392" y="306" fill="#7aa2f7">p</text>
-  <text x="404" y="306" fill="#565f89"> to prune</text>
-
-  <line x1="20" y1="322" x2="920" y2="322" stroke="#2a2e42"/>
-  <text x="24" y="348" fill="#565f89">q quit · : palette · ⇥ tab · p prune · r refresh · T theme · ? help</text>
+  <text x="28" y="550" fill="#7aa2f7" font-weight="bold"> INFO </text><text x="84" y="550" fill="#7aa2f7">8 images · 7 containers · 6.24 GB reclaimable</text>
+  <text x="28" y="586" fill="#7aa2f7" font-weight="bold">q</text><text x="40" y="586" fill="#a9b1d6"> quit</text><text x="86" y="586" fill="#414868">·</text>
+  <text x="102" y="586" fill="#7aa2f7" font-weight="bold">:</text><text x="114" y="586" fill="#a9b1d6"> palette</text><text x="196" y="586" fill="#414868">·</text>
+  <text x="212" y="586" fill="#7aa2f7" font-weight="bold">u</text><text x="224" y="586" fill="#a9b1d6"> check</text><text x="286" y="586" fill="#414868">·</text>
+  <text x="302" y="586" fill="#7aa2f7" font-weight="bold">U</text><text x="314" y="586" fill="#a9b1d6"> all</text><text x="356" y="586" fill="#414868">·</text>
+  <text x="372" y="586" fill="#7aa2f7" font-weight="bold">⏎</text><text x="388" y="586" fill="#a9b1d6"> details</text><text x="468" y="586" fill="#414868">·</text>
+  <text x="484" y="586" fill="#7aa2f7" font-weight="bold">p</text><text x="496" y="586" fill="#a9b1d6"> prune</text><text x="548" y="586" fill="#414868">·</text>
+  <text x="564" y="586" fill="#7aa2f7" font-weight="bold">r</text><text x="576" y="586" fill="#a9b1d6"> refresh</text><text x="650" y="586" fill="#414868">·</text>
+  <text x="666" y="586" fill="#7aa2f7" font-weight="bold">o</text><text x="678" y="586" fill="#a9b1d6"> sort</text><text x="730" y="586" fill="#414868">·</text>
+  <text x="746" y="586" fill="#7aa2f7" font-weight="bold">y</text><text x="758" y="586" fill="#a9b1d6"> select</text><text x="824" y="586" fill="#414868">·</text>
+  <text x="840" y="586" fill="#7aa2f7" font-weight="bold">T</text><text x="852" y="586" fill="#a9b1d6"> theme</text><text x="914" y="586" fill="#414868">·</text>
+  <text x="930" y="586" fill="#7aa2f7" font-weight="bold">?</text><text x="942" y="586" fill="#a9b1d6"> help</text>
 </svg>
