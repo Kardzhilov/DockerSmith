@@ -148,6 +148,21 @@ cargo build --release
 Prebuilt binaries for GNU Linux, musl Linux, and macOS (x86_64 and arm64), plus
 ARMv7 musl Linux, are attached to each [GitHub release](https://github.com/Kardzhilov/DockerSmith/releases).
 
+### Website development
+
+The project website is a Vite app in `website/`. To run it locally:
+
+```sh
+cd website
+npm install
+npm run dev
+```
+
+Create a production build with `npm run build`. Pushes to `main` that change files
+under `website/` automatically build and deploy the site to GitHub Pages. Before
+the first deployment, select **GitHub Actions** as the source under the repository's
+**Settings → Pages → Build and deployment** section.
+
 ## 🏷️ Releasing
 
 Releases are cut automatically by GitHub Actions on every push to `main`:
