@@ -25,3 +25,6 @@ Thumbs.db
 # any local overrides being committed accidentally)
 .env
 *.local.toml
+
+# Miscellaneous
+local/
