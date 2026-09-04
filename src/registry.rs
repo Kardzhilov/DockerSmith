@@ -111,6 +111,8 @@ pub struct RemoteImageMeta {
     pub version: Option<String>,
     /// Creation date (YYYY-MM-DD) of the latest image, if available.
     pub created: Option<String>,
+    /// Config digest of the selected platform manifest (also the local image id).
+    pub config_digest: String,
     /// Digest of the top-level manifest or index returned for the tag.
     pub index_digest: Option<String>,
     /// Selected platform-manifest digest when the top level is an index.
@@ -378,6 +380,7 @@ pub async fn fetch_remote_meta(
     Ok(RemoteImageMeta {
         version,
         created,
+        config_digest,
         index_digest,
         platform_digest,
         size,

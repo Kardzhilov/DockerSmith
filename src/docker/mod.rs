@@ -288,7 +288,8 @@ impl DockerClient {
 
         // A daemon and registry may report the index and platform-manifest digest
         // respectively. Resolve both before declaring a multi-arch image stale.
-        let remote_meta = if status == UpdateStatus::UpdateAvailable {
+        let verify_running_image = image_ref.digest.is_some();
+        let remote_meta = if status == UpdateStatus::UpdateAvailable || verify_running_image {
             let platform = self.docker.info().await.ok().and_then(|info| {
                 Some(crate::registry::RegistryPlatform {
                     os: info.os_type?,
@@ -303,16 +304,20 @@ impl DockerClient {
             None
         };
         if let Some(meta) = remote_meta.as_ref() {
-            let matching_digest = [
-                meta.index_digest.as_deref(),
-                meta.platform_digest.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|digest| repo_digests_match(&repo_digests, digest));
-            if let Some(digest) = matching_digest {
-                status = UpdateStatus::UpToDate;
-                remote_digest = Some(digest.to_string());
+            if let Some(config_status) = classify_config_status(&local_id, &meta.config_digest) {
+                status = config_status;
+            } else {
+                let matching_digest = [
+                    meta.index_digest.as_deref(),
+                    meta.platform_digest.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|digest| repo_digests_match(&repo_digests, digest));
+                if let Some(digest) = matching_digest {
+                    status = UpdateStatus::UpToDate;
+                    remote_digest = Some(digest.to_string());
+                }
             }
         }
 
@@ -1274,6 +1279,17 @@ fn classify_digest_status(local: &[String], remote: &str) -> UpdateStatus {
     }
 }
 
+fn classify_config_status(local_id: &str, remote_config_digest: &str) -> Option<UpdateStatus> {
+    if local_id.is_empty() || remote_config_digest.is_empty() {
+        return None;
+    }
+    Some(if local_id == remote_config_digest {
+        UpdateStatus::UpToDate
+    } else {
+        UpdateStatus::UpdateAvailable
+    })
+}
+
 /// A single stats sample.
 #[derive(Debug, Clone, Default)]
 pub struct ContainerStats {
@@ -1549,6 +1565,18 @@ mod tests {
         assert_eq!(
             classify_digest_status(&["example/app@sha256:local".to_string()], "sha256:remote"),
             UpdateStatus::UpdateAvailable
+        );
+    }
+
+    #[test]
+    fn config_digest_overrides_stale_repository_digest_match() {
+        assert_eq!(
+            classify_config_status("sha256:old-config", "sha256:new-config"),
+            Some(UpdateStatus::UpdateAvailable)
+        );
+        assert_eq!(
+            classify_config_status("sha256:new-config", "sha256:new-config"),
+            Some(UpdateStatus::UpToDate)
         );
     }
 }
